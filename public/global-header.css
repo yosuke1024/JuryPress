@@ -242,6 +242,13 @@
   background: rgba(59, 130, 246, 0.08);
 }
 
+/* Amber 700, a step darker than the green and blue above: the lighter ambers fall under
+   4.5:1 on the white menu surface. */
+.global-header-status.status-beta {
+  color: #B45309;
+  background: rgba(245, 158, 11, 0.12);
+}
+
 .global-header-status.status-discontinued,
 .global-header-status.status-開発終了 {
   color: #94A3B8;

@@ -31,7 +31,7 @@
         // pixapps.ai zone, and unlike JuryPress nothing ever copies a build of
         // it under public/, so a site-relative href would 404 in `wrangler
         // pages dev` and in every preview deploy.
-        { id: 'lensweave', label: { ja: 'LensWeave', en: 'LensWeave' }, href: 'https://pixapps.ai/lensweave/' }
+        { id: 'lensweave', label: { ja: 'LensWeave', en: 'LensWeave' }, href: 'https://pixapps.ai/lensweave/', status: { ja: 'Beta', en: 'Beta' } }
       ]
     },
     {
