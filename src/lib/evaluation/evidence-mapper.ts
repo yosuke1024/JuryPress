@@ -20,6 +20,7 @@ import {
   type ScopedStatement
 } from './mapping-scope';
 import { sanitizeErrorSummary } from './gemini-transport';
+import { WorkersAiTransportError } from './workers-ai-transport';
 import {
   assertProviderCredentials,
   resolveMappingModel as resolveProviderMappingModel,
@@ -487,7 +488,10 @@ export async function mapEvidence(input: {
     return {
       status: 'failed',
       map: null,
-      failureCategory: sanitizeErrorSummary(e),
+      // A Workers AI failure was already classified by its transport, from transport facts.
+      // The summary below is Gemini's: it sorts by substrings of the message, and a provider
+      // error that happens to say "too high" would be filed as an editorial failure.
+      failureCategory: e instanceof WorkersAiTransportError ? e.category : sanitizeErrorSummary(e),
       provider,
       requestedModel,
       modelVersion: null,

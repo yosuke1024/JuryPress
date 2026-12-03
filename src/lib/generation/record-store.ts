@@ -86,7 +86,9 @@ export function sha256(text: string): string {
  */
 export function assertNoSecrets(serialized: string, env: NodeJS.ProcessEnv = process.env): void {
   for (const name of SECRET_ENV_VARS) {
-    const value = env[name];
+    // Trimmed, because that is the form a transport sends: a secret stored with a trailing
+    // newline would otherwise be searched for with the newline attached, and never found.
+    const value = env[name]?.trim();
     if (!value || value.length < MIN_SECRET_LENGTH) continue;
     if (serialized.includes(value)) {
       throw new Error(`[Record Store] Refusing to persist a record containing the value of ${name}.`);

@@ -40,9 +40,17 @@ import {
  * An editorial generation runs for minutes, and a buffered HTTP response that stays silent that
  * long is cut off by the edge in front of the API before the model finishes. Streaming keeps
  * bytes moving. The stored `rawResponse` is the concatenation of the content deltas in arrival
- * order — the model's answer, verbatim — and a stream that ends before the model reports a
- * finish reason is a transport failure, never a response: a partial body is discarded and the
- * call is retried, exactly as a connection reset mid-body would be for a buffered response.
+ * order — the model's answer, verbatim.
+ *
+ * ── When a stream is a response ─────────────────────────────────────────────────────────────
+ * At exactly one point: when the model reports a finish reason. That rule cuts both ways, and
+ * both matter.
+ *   - Before it, what has arrived is a fragment. A stream that is cut, that carries an error
+ *     event, or that the server closes without a finish reason is a transport failure and is
+ *     never returned — a partial answer persisted as a response would be terminal for the run.
+ *   - After it, the answer is whole and the call is done. A connection that then drops, hangs
+ *     or sends something unreadable loses the usage tally and nothing else; it must not cause
+ *     the model to be called again for a response that was already obtained.
  */
 
 /** Identifies the transport implementation on the generation record. */
@@ -54,6 +62,16 @@ export const WORKERS_AI_API_BASE_URL = 'https://api.cloudflare.com/client/v4';
 /** Default wall-clock budget for one attempt, from request to last byte. */
 export const WORKERS_AI_DEFAULT_TIMEOUT_MS = 900_000;
 
+/** The longest delay a timer can hold; a larger value would overflow and fire immediately. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/**
+ * How long to wait, once the answer is whole, for the usage tally and the end-of-stream marker
+ * that normally follow within milliseconds. A server that sends neither is not waited on for
+ * the rest of the attempt's timeout.
+ */
+export const WORKERS_AI_POST_ANSWER_GRACE_MS = 10_000;
+
 /** Transport attempts for one call when the caller does not specify a budget. */
 export const WORKERS_AI_DEFAULT_MAX_ATTEMPTS = 3;
 
@@ -63,8 +81,8 @@ export const WORKERS_AI_DEFAULT_MAX_ATTEMPTS = 3;
  * Always stated, never left to a model default: Workers AI's defaults differ per model and some
  * are a few hundred tokens, which would cut an article off after its first paragraph. On this
  * API the bound covers the model's reasoning as well as its answer, and several current models
- * cannot turn reasoning off — so a caller's answer-sized bound is treated as a floor on this
- * ceiling rather than as the ceiling itself (see resolveMaxCompletionTokens).
+ * cannot turn reasoning off — so a caller's answer-sized bound is raised to this default rather
+ * than sent as is (see resolveMaxCompletionTokens).
  */
 export const WORKERS_AI_DEFAULT_MAX_OUTPUT_TOKENS = 32_000;
 
@@ -129,33 +147,50 @@ export function workersAiReasoningEffortFor(budget: ThinkingBudget): 'low' | 'hi
   return budget === 'low' ? 'low' : 'high';
 }
 
-function readPositiveInt(raw: string | undefined): number | null {
+/**
+ * Reads a positive integer from an environment variable, or null when it is unset.
+ *
+ * Whole-string digits only, and a value that is not one is refused rather than repaired:
+ * `parseInt` reads "32k" as 32 and "15m" as 15, which would quietly turn a typo into a 32-token
+ * ceiling or a 15 ms timeout. A setting nobody can read is a configuration error, not a default.
+ */
+function readPositiveInt(name: string, raw: string | undefined, max = Number.MAX_SAFE_INTEGER): number | null {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
-  const parsed = Number.parseInt(trimmed, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  const value = /^[1-9][0-9]*$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!Number.isSafeInteger(value) || value > max) {
+    const bound = max === Number.MAX_SAFE_INTEGER ? '' : ` no greater than ${max}`;
+    throw new WorkersAiTransportError('INVALID_CONFIGURATION', 0, `${name} must be a positive integer${bound}`);
+  }
+  return value;
 }
 
 export function resolveWorkersAiTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
-  return readPositiveInt(env.JURYPRESS_WORKERS_AI_TIMEOUT_MS) ?? WORKERS_AI_DEFAULT_TIMEOUT_MS;
+  return readPositiveInt('JURYPRESS_WORKERS_AI_TIMEOUT_MS', env.JURYPRESS_WORKERS_AI_TIMEOUT_MS, MAX_TIMER_DELAY_MS)
+    ?? WORKERS_AI_DEFAULT_TIMEOUT_MS;
 }
 
 /**
  * The completion-token ceiling for one request.
  *
- * The caller's bound is honoured when it is the larger of the two and otherwise raised to the
- * transport ceiling. Callers size `maxOutputTokens` for the answer alone (a mapping pass may
- * ask for as little as a few thousand); here that number would also have to pay for reasoning,
- * and a model that spends it all thinking returns no answer at all. The ceiling still bounds a
- * runaway response, which is what the caller's bound was for.
+ * When the operator has set JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS, that number is the ceiling
+ * for every request, full stop — it is the one way to keep a request inside a model's output
+ * limit, so no caller may exceed it.
+ *
+ * Otherwise the caller's bound is honoured when it is larger than the transport default and
+ * raised to the default when it is smaller. Callers size `maxOutputTokens` for the answer alone
+ * (a mapping pass may ask for as little as a few thousand); here that number would also have to
+ * pay for reasoning, and a model that spends it all thinking returns no answer at all.
  */
 export function resolveMaxCompletionTokens(
   request: Pick<LlmGenerationRequest, 'maxOutputTokens'>,
   env: NodeJS.ProcessEnv = process.env
 ): number {
-  const ceiling = readPositiveInt(env.JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS)
-    ?? WORKERS_AI_DEFAULT_MAX_OUTPUT_TOKENS;
-  return Math.max(ceiling, request.maxOutputTokens ?? 0);
+  const configured = readPositiveInt(
+    'JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS', env.JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS
+  );
+  if (configured !== null) return configured;
+  return Math.max(WORKERS_AI_DEFAULT_MAX_OUTPUT_TOKENS, request.maxOutputTokens ?? 0);
 }
 
 /**
@@ -190,7 +225,11 @@ export function buildWorkersAiRequestBody(
 export class WorkersAiTransportError extends Error {
   public readonly category: string;
   public readonly attemptCount: number;
-  /** HTTP status of the last attempt, when it got far enough to have one. */
+  /**
+   * The HTTP error status of the last attempt, when there was one. Left undefined when the
+   * exchange failed after a 2xx — a cut stream is not an "HTTP 200" failure, and a caller that
+   * summarises errors by status would file it as one.
+   */
   public readonly status: number | undefined;
   // The two names the daily runner reads off a failed generation to fill the failure record.
   public readonly totalAttempts: number;
@@ -214,12 +253,19 @@ export interface WorkersAiApiError {
 }
 
 /**
- * Reads the error out of a failed response body. Understands Cloudflare's envelope
- * (`errors: [{ code, message }]`) and the chat-completion one (`error: { code, message }`);
- * anything else — an HTML error page from the edge, say — yields no code and no message rather
- * than a page of markup in a log line.
+ * Reads the error out of a response body or a stream event. Understands Cloudflare's envelope
+ * (`errors: [{ code, message }]`), the chat-completion one (`error: { code, message }`) and an
+ * object that is itself the error (`{ object: "error", message, code }`); anything else — an
+ * HTML error page from the edge, say — yields no code and no message rather than a page of
+ * markup in a log line.
+ *
+ * `assumeError` is for a payload already known to be an error by other means (the data of a
+ * stream event the server named `error`): it is read as one whatever its shape.
  */
-export function readWorkersAiApiError(payload: unknown): WorkersAiApiError | null {
+export function readWorkersAiApiError(
+  payload: unknown,
+  options: { assumeError?: boolean } = {}
+): WorkersAiApiError | null {
   if (!payload || typeof payload !== 'object') return null;
   const body = payload as Record<string, unknown>;
 
@@ -240,6 +286,7 @@ export function readWorkersAiApiError(payload: unknown): WorkersAiApiError | nul
     const single = pick(body.error);
     if (single) return single;
   }
+  if (body.object === 'error' || options.assumeError) return pick(body) ?? { code: null, message: '' };
   if (body.success === false) return { code: null, message: '' };
   return null;
 }
@@ -255,6 +302,10 @@ export function readWorkersAiApiError(payload: unknown): WorkersAiApiError | nul
  * Terminal categories are the ones no retry inside an attempt budget can fix: a wrong or retired
  * model identifier, a credential that does not authenticate, a model the account may not use.
  * Retrying those only delays the same answer.
+ *
+ * Statuses and provider error codes decide first. Message text is consulted only on a 4xx, and
+ * only to tell two 4xx causes apart: a 503 that happens to mention "authentication" is an
+ * outage, and calling it a rejected credential would end a run a retry would have finished.
  */
 export function classifyWorkersAiFailure(input: {
   timedOut: boolean;
@@ -268,21 +319,20 @@ export function classifyWorkersAiFailure(input: {
   const status = input.httpStatus;
   const code = input.apiError ? Number(input.apiError.code) : Number.NaN;
   const message = (input.apiError?.message ?? '').toLowerCase();
+  const clientError = status !== null && status >= 400 && status < 500;
 
   // 410 / 5028: the pinned model has been retired from the catalogue.
-  if (status === 410 || code === 5028 || message.includes('deprecated')) {
-    return { category: 'MODEL_DEPRECATED', retryable: false };
-  }
+  if (status === 410 || code === 5028) return { category: 'MODEL_DEPRECATED', retryable: false };
   // 5007: the identifier names no model.
-  if (code === 5007 || message.includes('no such model')) {
+  if (code === 5007 || (clientError && message.includes('no such model'))) {
     return { category: 'MODEL_NOT_FOUND', retryable: false };
   }
   // 10000 is the Cloudflare API's authentication error, whichever status carries it.
-  if (status === 401 || code === 10000 || message.includes('authentication')) {
+  if (status === 401 || code === 10000 || (status === 403 && message.includes('authentication'))) {
     return { category: 'AUTHENTICATION_FAILED', retryable: false };
   }
   // A daily allocation does not refill inside an attempt budget.
-  if (message.includes('free allocation')) {
+  if (clientError && message.includes('free allocation')) {
     return { category: 'FREE_ALLOCATION_EXHAUSTED', retryable: false };
   }
   // Authenticated, but not for this: the model needs a plan the account is not on, or the
@@ -296,6 +346,9 @@ export function classifyWorkersAiFailure(input: {
   }
   if (status !== null && status >= 500) return { category: 'PROVIDER_UNAVAILABLE', retryable: true };
   if (status !== null && status >= 400) return { category: 'INVALID_REQUEST', retryable: false };
+  // An error reported inside a 2xx: a failed envelope, or an error event part-way through a
+  // stream. The generation broke on the provider's side, which is what a retry is for.
+  if (input.apiError) return { category: 'PROVIDER_ERROR_IN_RESPONSE', retryable: true };
   return { category: 'UNKNOWN_TRANSPORT_ERROR', retryable: true };
 }
 
@@ -332,9 +385,16 @@ export interface WorkersAiCompletion {
   usage: unknown;
   /** An error the response itself carried (a failed envelope, or an error event mid-stream). */
   apiError: WorkersAiApiError | null;
-  /** True once the response is known to be whole: a finish reason, or the end-of-stream marker. */
+  /**
+   * True once the answer is known to be whole: the model reported a finish reason, and nothing
+   * before it was an error or unreadable. The end-of-stream marker alone does NOT make a
+   * response whole — a server can close a stream it gave up on just as politely as one it
+   * finished.
+   */
   complete: boolean;
-  /** True when part of the stream could not be read as an event. */
+  /** True once the end-of-stream marker (`[DONE]`) has been read. */
+  ended: boolean;
+  /** True when part of the response could not be read and may have carried content. */
   malformed: boolean;
 }
 
@@ -347,12 +407,24 @@ function emptyCompletion(): WorkersAiCompletion {
     usage: null,
     apiError: null,
     complete: false,
+    ended: false,
     malformed: false
   };
 }
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/**
+ * Finish reasons that report a generation that FAILED rather than one that finished. A model
+ * that stops on its own, at a token ceiling or at a content filter has answered; one whose
+ * finish reason is `error` has not, and what preceded it is a fragment.
+ */
+const FAILED_FINISH_REASON = /^(?:error|failed?|abort(?:ed)?|cancell?ed|timeout)$/i;
+
+function failedFinish(finishReason: string): WorkersAiApiError {
+  return { code: null, message: `generation finished with reason "${finishReason.toLowerCase()}"` };
 }
 
 /** Reads a buffered (non-streamed) chat-completion body. */
@@ -391,8 +463,12 @@ export function readWorkersAiCompletionBody(bodyText: string): WorkersAiCompleti
       if (typeof content === 'string') completion.content = content;
     }
     completion.finishReason = nonEmptyString((choice as Record<string, unknown>).finish_reason);
-    // A buffered body that parsed and carries a choice is whole by construction.
-    completion.complete = true;
+    if (completion.finishReason && FAILED_FINISH_REASON.test(completion.finishReason)) {
+      completion.apiError ??= failedFinish(completion.finishReason);
+    } else {
+      // A buffered body that parsed and carries a choice is whole by construction.
+      completion.complete = true;
+    }
   }
   return completion;
 }
@@ -403,11 +479,27 @@ export function readWorkersAiCompletionBody(bodyText: string): WorkersAiCompleti
  * Fed decoded text in whatever pieces the network delivers; event boundaries are found here, so
  * a chunk that ends mid-event — or mid-line — is carried over to the next. Only `delta.content`
  * is kept: reasoning deltas are the model's scratch work, not its answer, and are never stored.
+ *
+ * The answer is whole at exactly one point: when the model reports a finish reason. Before
+ * that, an error event or an event that cannot be read makes the response a failure. After it,
+ * nothing can — later events add the usage tally and are otherwise ignored, so a connection
+ * that misbehaves once the answer is in hand cannot take the answer back.
  */
 export class WorkersAiStreamAccumulator {
   private buffer = '';
   private dataLines: string[] = [];
+  private eventName: string | null = null;
   private readonly completion = emptyCompletion();
+
+  /** True once the model has reported a finish reason: the answer is whole. */
+  public get answered(): boolean {
+    return this.completion.complete;
+  }
+
+  /** True once the end-of-stream marker has been read: nothing after it belongs to the response. */
+  public get ended(): boolean {
+    return this.completion.ended;
+  }
 
   public push(text: string): void {
     this.buffer += text;
@@ -438,37 +530,58 @@ export class WorkersAiStreamAccumulator {
     if (line.startsWith(':')) return;
     if (line.startsWith('data:')) {
       this.dataLines.push(line.slice(5).replace(/^ /, ''));
+    } else if (line.startsWith('event:')) {
+      this.eventName = line.slice(6).trim().toLowerCase();
     }
-    // `event:`, `id:` and `retry:` fields carry nothing this reader needs.
+    // `id:` and `retry:` fields carry nothing this reader needs.
   }
 
   private dispatch(): void {
+    const eventName = this.eventName;
+    this.eventName = null;
     if (this.dataLines.length === 0) return;
     const payload = this.dataLines.join('\n');
     this.dataLines = [];
 
-    if (payload.trim() === '[DONE]') {
-      this.completion.complete = true;
+    const trimmed = payload.trim();
+    // An event whose data is empty carries nothing; the SSE specification says to ignore it.
+    if (trimmed === '') return;
+    if (trimmed === '[DONE]') {
+      this.completion.ended = true;
       return;
     }
 
-    let event: unknown;
+    let event: unknown = null;
+    let readable = true;
     try {
       event = JSON.parse(payload);
     } catch {
+      readable = false;
+    }
+    const chunk = readable && event && typeof event === 'object' && !Array.isArray(event)
+      ? event as Record<string, unknown>
+      : null;
+
+    // The answer is already whole. Only the bookkeeping that trails it is still of interest.
+    if (this.completion.complete) {
+      if (chunk?.usage && typeof chunk.usage === 'object') this.completion.usage = chunk.usage;
+      return;
+    }
+
+    if (eventName === 'error') {
+      this.completion.apiError = (chunk ? readWorkersAiApiError(chunk, { assumeError: true }) : null)
+        ?? { code: null, message: readable ? '' : trimmed };
+      return;
+    }
+    if (!chunk) {
       // An event that cannot be read may have carried content, so the response can no longer
       // be claimed verbatim. It is a transport failure, not something to paper over.
       this.completion.malformed = true;
       return;
     }
-    if (!event || typeof event !== 'object') {
-      this.completion.malformed = true;
-      return;
-    }
-    const chunk = event as Record<string, unknown>;
 
     const apiError = readWorkersAiApiError(chunk);
-    if (apiError) this.completion.apiError = apiError;
+    if (apiError) this.completion.apiError ??= apiError;
 
     this.completion.model ??= nonEmptyString(chunk.model);
     this.completion.responseId ??= nonEmptyString(chunk.id);
@@ -483,10 +596,51 @@ export class WorkersAiStreamAccumulator {
       if (typeof content === 'string') this.completion.content += content;
     }
     const finishReason = nonEmptyString((choice as Record<string, unknown>).finish_reason);
-    if (finishReason) {
-      this.completion.finishReason = finishReason;
+    if (!finishReason) return;
+
+    this.completion.finishReason = finishReason;
+    if (FAILED_FINISH_REASON.test(finishReason)) {
+      this.completion.apiError ??= failedFinish(finishReason);
+    } else if (!this.completion.apiError && !this.completion.malformed) {
       this.completion.complete = true;
     }
+  }
+}
+
+/**
+ * Routes a response body to the reader its framing calls for.
+ *
+ * The body decides the framing — not the request, and not the Content-Type header. A model that
+ * ignores `stream` answers with one JSON document; a proxy can relabel or drop the header on a
+ * perfectly good event stream. A JSON document starts with a brace and an event stream never
+ * does, so the first character settles it without trusting either.
+ */
+class WorkersAiResponseBody {
+  public framing: 'sse' | 'json' | null = null;
+  public readonly stream = new WorkersAiStreamAccumulator();
+  private undecided = '';
+  private jsonText = '';
+
+  public push(text: string): void {
+    let chunk = text;
+    if (this.framing === null) {
+      this.undecided += text;
+      const first = this.undecided.trimStart().charAt(0);
+      if (first === '') return;
+      this.framing = first === '{' || first === '[' ? 'json' : 'sse';
+      chunk = this.undecided;
+      this.undecided = '';
+    }
+    if (this.framing === 'json') this.jsonText += chunk;
+    else this.stream.push(chunk);
+  }
+
+  public finish(): WorkersAiCompletion {
+    if (this.framing === 'json') return readWorkersAiCompletionBody(this.jsonText);
+    const completion = this.stream.finish();
+    // A success status with no body at all: there is nothing to read as either framing.
+    if (this.framing === null) completion.malformed = true;
+    return completion;
   }
 }
 
@@ -498,11 +652,22 @@ function fencedJsonDetected(rawResponse: string): boolean {
   return strictParse(fence[1].trim()) !== null;
 }
 
-/** Keeps a provider error message printable and free of the two values this module holds. */
+/** A provider-supplied token (an error code, a finish reason) that is safe to print as is. */
+const PRINTABLE_TOKEN = /^[A-Za-z0-9_.-]{1,40}$/;
+
+/**
+ * Keeps a provider error message printable and free of the two values this module holds.
+ *
+ * The match is case-insensitive: the account identifier is hex, and an API that echoes it back
+ * inside a path is under no obligation to echo its case. Whitespace is collapsed so provider
+ * text cannot start a log line of its own.
+ */
 function sanitizeDetail(text: string, secrets: string[]): string {
   let out = text;
   for (const secret of secrets) {
-    if (secret.length >= 8) out = out.split(secret).join('[redacted]');
+    if (secret.length < 8) continue;
+    const literal = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(literal, 'gi'), '[redacted]');
   }
   out = out.replace(/\s+/g, ' ').trim();
   return out.length > 300 ? `${out.slice(0, 300)}…` : out;
@@ -516,6 +681,7 @@ type AttemptOutcome =
       retryable: boolean;
       httpStatus: number | null;
       apiError: WorkersAiApiError | null;
+      finishReason?: string | null;
     };
 
 type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
@@ -525,23 +691,26 @@ export class WorkersAiTransport implements LlmTransport {
 
   private readonly env: NodeJS.ProcessEnv;
   private readonly fetchImpl: FetchLike;
+  private readonly postAnswerGraceMs: number;
 
-  constructor(options: { env?: NodeJS.ProcessEnv; fetchImpl?: FetchLike } = {}) {
+  constructor(options: { env?: NodeJS.ProcessEnv; fetchImpl?: FetchLike; postAnswerGraceMs?: number } = {}) {
     this.env = options.env ?? process.env;
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.postAnswerGraceMs = options.postAnswerGraceMs ?? WORKERS_AI_POST_ANSWER_GRACE_MS;
   }
 
   public async generate(request: LlmGenerationRequest): Promise<RawTransportResult> {
     // Re-checked here, not only on the preflight: this is the line that turns the account
     // identifier into a URL, and it must never do that with a value nobody validated.
     assertProviderCredentials('cloudflare-workers-ai', this.env);
-    const accountId = this.env.CLOUDFLARE_ACCOUNT_ID!.trim();
+    const accountId = this.env.CLOUDFLARE_ACCOUNT_ID!.trim().toLowerCase();
     const apiToken = this.env.CLOUDFLARE_WORKERS_AI_API_TOKEN!.trim();
 
     const maxAttempts = request.maxAttempts?.primary ?? WORKERS_AI_DEFAULT_MAX_ATTEMPTS;
+    // Both throw on a value that is set but unreadable, before anything is sent.
     const timeoutMs = resolveWorkersAiTimeoutMs(this.env);
-    const stream = resolveWorkersAiStreaming(this.env);
     const maxCompletionTokens = resolveMaxCompletionTokens(request, this.env);
+    const stream = resolveWorkersAiStreaming(this.env);
     const url = `${WORKERS_AI_API_BASE_URL}/accounts/${accountId}/ai/v1/chat/completions`;
     const body = JSON.stringify(buildWorkersAiRequestBody(request, { stream, maxCompletionTokens }));
 
@@ -602,16 +771,27 @@ export class WorkersAiTransport implements LlmTransport {
       }
 
       lastCategory = outcome.category;
-      lastStatus = outcome.httpStatus ?? undefined;
+      lastStatus = outcome.httpStatus !== null && outcome.httpStatus >= 400 ? outcome.httpStatus : undefined;
       const parts: string[] = [];
       if (outcome.httpStatus !== null) parts.push(`HTTP ${outcome.httpStatus}`);
-      if (outcome.apiError?.code !== null && outcome.apiError?.code !== undefined) {
-        parts.push(`code ${outcome.apiError.code}`);
-      }
-      if (outcome.apiError?.message) {
-        parts.push(sanitizeDetail(outcome.apiError.message, [apiToken, accountId]));
-      }
+      // Codes and finish reasons are provider-supplied text: redacted like any other, and then
+      // printed only if what is left still looks like the short token it is supposed to be.
+      const secrets = [apiToken, accountId];
+      const printableToken = (value: unknown): string | null => {
+        if (typeof value === 'number') return String(value);
+        if (typeof value !== 'string') return null;
+        const clean = sanitizeDetail(value, secrets);
+        return PRINTABLE_TOKEN.test(clean) ? clean : null;
+      };
+      const code = printableToken(outcome.apiError?.code);
+      if (code !== null) parts.push(`code ${code}`);
+      if (outcome.apiError?.message) parts.push(sanitizeDetail(outcome.apiError.message, secrets));
+      const finishReason = printableToken(outcome.finishReason);
+      if (finishReason !== null) parts.push(`finish_reason ${finishReason}`);
       if (outcome.category === 'TIMEOUT') parts.push(`timeout after ${timeoutMs}ms`);
+      if (outcome.category === 'STREAM_ENDED_WITHOUT_FINISH_REASON') {
+        parts.push('set JURYPRESS_WORKERS_AI_STREAM=false if this model never reports one');
+      }
       lastDetail = parts.length > 0 ? parts.join(', ') : undefined;
 
       console.warn(
@@ -649,6 +829,7 @@ export class WorkersAiTransport implements LlmTransport {
       timedOut = true;
       controller.abort();
     }, input.timeoutMs);
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
 
     const fail = (httpStatus: number | null, apiError: WorkersAiApiError | null, networkError: boolean): AttemptOutcome => {
       const classified = classifyWorkersAiFailure({ timedOut, networkError, httpStatus, apiError });
@@ -666,6 +847,9 @@ export class WorkersAiTransport implements LlmTransport {
             Accept: input.stream ? 'text/event-stream' : 'application/json'
           },
           body: input.body,
+          // Never followed. A redirect would re-post the prompt to wherever it pointed and take
+          // that host's answer for the provider's.
+          redirect: 'error',
           signal: controller.signal
         });
       } catch {
@@ -682,52 +866,90 @@ export class WorkersAiTransport implements LlmTransport {
         return fail(response.status, apiError, false);
       }
 
-      // The server decides the framing, not the request: a model that ignores `stream` answers
-      // with one JSON body, and that is read as what it is rather than rejected.
-      const streamed = (response.headers.get('content-type') ?? '').includes('text/event-stream');
-      let completion: WorkersAiCompletion;
+      const body = new WorkersAiResponseBody();
+      let readFailed = false;
       try {
-        if (streamed) {
-          if (!response.body) return fail(response.status, null, true);
-          const accumulator = new WorkersAiStreamAccumulator();
+        const reader = response.body?.getReader();
+        if (!reader) {
+          body.push(await response.text());
+        } else {
           const decoder = new TextDecoder();
-          const reader = response.body.getReader();
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
-            accumulator.push(decoder.decode(value, { stream: true }));
+            body.push(decoder.decode(value, { stream: true }));
+            if (body.framing !== 'sse') continue;
+            // The end-of-stream marker: nothing after it is part of the response, so there is
+            // nothing to wait for — even if the server leaves the connection open.
+            if (body.stream.ended) {
+              void reader.cancel().catch(() => undefined);
+              break;
+            }
+            // The answer is whole. What may still follow is the usage tally and the marker;
+            // they get a short grace period, not the rest of the attempt's timeout.
+            if (body.stream.answered && graceTimer === undefined) {
+              graceTimer = setTimeout(() => {
+                void reader.cancel().catch(() => undefined);
+              }, this.postAnswerGraceMs);
+            }
           }
-          accumulator.push(decoder.decode());
-          completion = accumulator.finish();
-        } else {
-          completion = readWorkersAiCompletionBody(await response.text());
+          body.push(decoder.decode());
         }
       } catch {
         // The connection dropped, or the timeout aborted it, while the body was arriving.
+        readFailed = true;
+      }
+
+      const completion = body.finish();
+      // A read that failed only matters if the answer was still arriving. Once the model has
+      // reported its finish reason the answer is whole, and the bytes lost after it took
+      // nothing from it but the tally — discarding it would mean calling the model again for a
+      // response that had already been obtained.
+      if (readFailed && !(body.framing === 'sse' && completion.complete)) {
         return fail(response.status, null, true);
       }
 
       const failWith = (category: string, retryable: boolean): AttemptOutcome => ({
-        kind: 'failure', category, retryable, httpStatus: response.status, apiError: completion.apiError
+        kind: 'failure',
+        category,
+        retryable,
+        httpStatus: response.status,
+        apiError: completion.apiError,
+        finishReason: completion.finishReason
       });
 
       // An error the response itself reported outranks whatever text preceded it.
       if (completion.apiError) return fail(response.status, completion.apiError, false);
       if (completion.malformed) return failWith('RESPONSE_PROTOCOL_ERROR', true);
-      // Ended without a finish reason: the stream was cut, and what arrived is a fragment.
-      if (!completion.complete) return failWith('STREAM_INTERRUPTED', true);
+      if (!completion.complete) {
+        // No finish reason: what arrived is a fragment. A stream that was cut is retried. One
+        // the server ended deliberately, marker and all, would end the same way again — a model
+        // that never reports a finish reason has to be read buffered instead.
+        return completion.ended
+          ? failWith('STREAM_ENDED_WITHOUT_FINISH_REASON', false)
+          : failWith('STREAM_INTERRUPTED', true);
+      }
       if (completion.content.length === 0) {
-        // Finished, and said nothing. When the model stopped at the token ceiling it spent the
-        // whole budget reasoning — the same request would end the same way, so it is not
-        // retried; raise JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS instead.
-        return completion.finishReason === 'length'
-          ? failWith('OUTPUT_BUDGET_EXHAUSTED_BEFORE_ANSWER', false)
-          : failWith('EMPTY_RESPONSE', true);
+        // Finished, and said nothing. There is no answer to persist — and asking again because
+        // of what the model wrote, or did not write, is the one thing a transport must never
+        // do. So this is terminal either way, and the run stays resumable. At the token ceiling
+        // the model spent the whole budget reasoning: raise
+        // JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS before resuming.
+        return failWith(
+          completion.finishReason === 'length' ? 'OUTPUT_BUDGET_EXHAUSTED_BEFORE_ANSWER' : 'EMPTY_RESPONSE',
+          false
+        );
       }
 
-      return { kind: 'response', completion, streamed, durationMs: Date.now() - startedAt };
+      return {
+        kind: 'response',
+        completion,
+        streamed: body.framing === 'sse',
+        durationMs: Date.now() - startedAt
+      };
     } finally {
       clearTimeout(timer);
+      clearTimeout(graceTimer);
     }
   }
 }

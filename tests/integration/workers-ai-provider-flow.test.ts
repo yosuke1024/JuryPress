@@ -4,7 +4,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createEditorialFixture } from '../fixtures/refined-review';
 import { generateAndPersist } from '../../src/lib/generation/pipeline';
-import { readRecord, recordsDir } from '../../src/lib/generation/record-store';
+import { assertNoSecrets, readRecord, recordsDir } from '../../src/lib/generation/record-store';
+import { mapEvidence } from '../../src/lib/evaluation/evidence-mapper';
 import { Evaluator } from '../../src/lib/evaluation/evaluator';
 import {
   WORKERS_AI_WRAPPER_SYSTEM_PROMPT,
@@ -220,5 +221,90 @@ describe('Workers AI provider — response-first persistence', () => {
     } finally {
       delete process.env.JURYPRESS_LLM_PROVIDER;
     }
+  });
+});
+
+describe('Workers AI provider — evidence mapping keeps the category the transport assigned', () => {
+  // The mapper summarises failures with a helper written for Gemini, which sorts by HTTP status
+  // and by substrings of the message. Fed a Workers AI error it filed a cut stream as
+  // "HTTP_200" and a provider message containing "too high" as an editorial failure — and that
+  // string is written to the record.
+  const fixture = createEditorialFixture();
+
+  beforeEach(() => {
+    process.env.CLOUDFLARE_WORKERS_AI_API_TOKEN = API_TOKEN;
+    process.env.CLOUDFLARE_ACCOUNT_ID = ACCOUNT_ID;
+  });
+  afterEach(() => {
+    delete process.env.CLOUDFLARE_WORKERS_AI_API_TOKEN;
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+  });
+
+  function mapWith(respond: () => Response) {
+    let requestCount = 0;
+    const transport = new WorkersAiTransport({
+      env: { NODE_ENV: 'test', CLOUDFLARE_WORKERS_AI_API_TOKEN: API_TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT_ID },
+      fetchImpl: async () => { requestCount += 1; return respond(); }
+    });
+    return mapEvidence({
+      content: fixture.generatedOutput,
+      articleHash: 'a'.repeat(64),
+      evidences: fixture.context.evidences as any,
+      mappedAt: '2026-12-03T00:00:00.000Z',
+      model: MODEL,
+      provider: 'cloudflare-workers-ai',
+      transport
+    }).then(result => ({ result, requestCount: () => requestCount }));
+  }
+
+  it('names a cut stream as what it is, not as an HTTP 200', async () => {
+    const { result, requestCount } = await mapWith(() => new Response(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '{"entries":[' }, finish_reason: null }] })}\n\n`,
+      { status: 200, headers: { 'content-type': 'text/event-stream' } }
+    ));
+    expect(result.status).toBe('failed');
+    expect(result.failureCategory).toBe('STREAM_INTERRUPTED');
+    // Mapping is best-effort: one attempt, then the article publishes without a map.
+    expect(requestCount()).toBe(1);
+  });
+
+  it('does not read a provider message as an editorial verdict', async () => {
+    const { result } = await mapWith(() => new Response(
+      JSON.stringify({ success: false, errors: [{ code: 8000, message: 'max_completion_tokens is too high for this model' }] }),
+      { status: 400, headers: { 'content-type': 'application/json' } }
+    ));
+    expect(result.failureCategory).toBe('INVALID_REQUEST');
+  });
+
+  it('reports an unreadable setting as a configuration failure', async () => {
+    process.env.JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS = '32k';
+    try {
+      const transport = new WorkersAiTransport({
+        fetchImpl: async () => { throw new Error('must not be reached'); }
+      });
+      const result = await mapEvidence({
+        content: fixture.generatedOutput,
+        articleHash: 'a'.repeat(64),
+        evidences: fixture.context.evidences as any,
+        mappedAt: '2026-12-03T00:00:00.000Z',
+        model: MODEL,
+        provider: 'cloudflare-workers-ai',
+        transport
+      });
+      expect(result.status).toBe('failed');
+      expect(result.failureCategory).toBe('INVALID_CONFIGURATION');
+    } finally {
+      delete process.env.JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS;
+    }
+  });
+});
+
+describe('the record guard looks for a secret in the form a transport sends it', () => {
+  it('finds a credential whose stored value carries a trailing newline', () => {
+    // A secret pasted with a newline is sent trimmed. Searching for it untrimmed would look
+    // for the newline too, and miss the value sitting in a record.
+    const env = { CLOUDFLARE_WORKERS_AI_API_TOKEN: `${API_TOKEN}\n` };
+    expect(() => assertNoSecrets(JSON.stringify({ leaked: API_TOKEN }), env)).toThrow(/CLOUDFLARE_WORKERS_AI_API_TOKEN/);
+    expect(() => assertNoSecrets(JSON.stringify({ fine: 'nothing here' }), env)).not.toThrow();
   });
 });

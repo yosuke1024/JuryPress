@@ -445,6 +445,47 @@ describe('failure classification', () => {
       .toEqual({ category: 'NETWORK_ERROR', retryable: true });
   });
 
+  it('never lets the wording of an outage make it terminal', () => {
+    // Message text only tells two 4xx causes apart. A 5xx is an outage whatever it says, and
+    // filing it as a rejected credential or a retired model would end a run a retry finishes.
+    expect(classify(503, null, 'Authentication service temporarily unavailable'))
+      .toEqual({ category: 'PROVIDER_UNAVAILABLE', retryable: true });
+    expect(classify(500, null, 'internal error in deprecated code path'))
+      .toEqual({ category: 'PROVIDER_UNAVAILABLE', retryable: true });
+    expect(classify(502, null, 'no such model upstream')).toEqual({ category: 'PROVIDER_UNAVAILABLE', retryable: true });
+    expect(classify(503, null, 'daily free allocation service down'))
+      .toEqual({ category: 'PROVIDER_UNAVAILABLE', retryable: true });
+  });
+
+  it('does not mistake a deprecated parameter for a deprecated model', () => {
+    expect(classify(400, null, "'max_tokens' is deprecated, use 'max_completion_tokens'"))
+      .toEqual({ category: 'INVALID_REQUEST', retryable: false });
+  });
+
+  it('still recognises the two 4xx causes that only the message distinguishes', () => {
+    expect(classify(403, null, 'Authentication error')).toEqual({ category: 'AUTHENTICATION_FAILED', retryable: false });
+    expect(classify(400, null, 'No such model @cf/x/y')).toEqual({ category: 'MODEL_NOT_FOUND', retryable: false });
+  });
+
+  it('retries an error reported inside a successful response, unless its code is terminal', () => {
+    expect(classify(200, 3040, 'Capacity temporarily exceeded'))
+      .toEqual({ category: 'PROVIDER_ERROR_IN_RESPONSE', retryable: true });
+    expect(classify(200, null, 'upstream failure')).toEqual({ category: 'PROVIDER_ERROR_IN_RESPONSE', retryable: true });
+    expect(classify(200, 5028, 'Model deprecated')).toEqual({ category: 'MODEL_DEPRECATED', retryable: false });
+    expect(classify(200)).toEqual({ category: 'UNKNOWN_TRANSPORT_ERROR', retryable: true });
+  });
+
+  it('reads an object that is itself the error, and an event already known to be one', () => {
+    expect(readWorkersAiApiError({ object: 'error', message: 'engine died', code: 500 }))
+      .toEqual({ code: 500, message: 'engine died' });
+    expect(readWorkersAiApiError({ object: 'error' })).toEqual({ code: null, message: '' });
+    // Without the marker the same fields are not an error: a chunk may carry a `message`.
+    expect(readWorkersAiApiError({ message: 'hello' })).toBeNull();
+    expect(readWorkersAiApiError({ message: 'engine died' }, { assumeError: true }))
+      .toEqual({ code: null, message: 'engine died' });
+    expect(readWorkersAiApiError({}, { assumeError: true })).toEqual({ code: null, message: '' });
+  });
+
   it('reads the error out of either envelope and nothing out of markup', () => {
     expect(readWorkersAiApiError({ success: false, errors: [{ code: 5007, message: 'No such model' }] }))
       .toEqual({ code: 5007, message: 'No such model' });
@@ -575,12 +616,25 @@ describe('transport failure is a real failure, never a fallback', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('retries a response that finished normally but said nothing', async () => {
-    const empty = sseResponse([chunkEvent({ content: '' }), finishEvent('stop'), DONE]);
-    const { calls, transport } = transportWith([empty, streamedAnswer('{"ok":true}')]);
-    const result = await transport.generate(REQUEST);
-    expect(calls).toHaveLength(2);
-    expect(result.attemptCount).toBe(2);
+  it('does not ask again when the model finished and said nothing', async () => {
+    // Whether the model stopped on its own, was filtered, or put its whole answer in the
+    // reasoning stream, the decision to call it again would rest on what it wrote. There is
+    // nothing to persist either, so the run fails — once — and stays resumable.
+    const silences = [
+      sseResponse([chunkEvent({ content: '' }), finishEvent('stop'), DONE]),
+      sseResponse([finishEvent('content_filter'), DONE]),
+      sseResponse([chunkEvent({ reasoning_content: '{"ok":true}' }), finishEvent('stop'), DONE])
+    ];
+    for (const silent of silences) {
+      const { calls, transport } = transportWith([silent, streamedAnswer('{"ok":true}')]);
+      const error = await transport.generate(REQUEST).catch(e => e);
+      expect(error).toBeInstanceOf(WorkersAiTransportError);
+      expect(error.category).toBe('EMPTY_RESPONSE');
+      expect(calls).toHaveLength(1);
+    }
+    const filtered = transportWith([sseResponse([finishEvent('content_filter'), DONE])]);
+    const error = await filtered.transport.generate(REQUEST).catch(e => e);
+    expect(error.message).toContain('finish_reason content_filter');
   });
 
   it('aborts an attempt that outlives the timeout', async () => {
@@ -667,11 +721,38 @@ describe('metadata is read, never invented', () => {
 });
 
 describe('request bounds', () => {
-  it('falls back to the default timeout for absent or nonsensical values', () => {
+  it('uses the default timeout when none is set', () => {
     expect(resolveWorkersAiTimeoutMs({})).toBe(WORKERS_AI_DEFAULT_TIMEOUT_MS);
-    expect(resolveWorkersAiTimeoutMs({ JURYPRESS_WORKERS_AI_TIMEOUT_MS: 'soon' })).toBe(WORKERS_AI_DEFAULT_TIMEOUT_MS);
-    expect(resolveWorkersAiTimeoutMs({ JURYPRESS_WORKERS_AI_TIMEOUT_MS: '-5' })).toBe(WORKERS_AI_DEFAULT_TIMEOUT_MS);
+    expect(resolveWorkersAiTimeoutMs({ JURYPRESS_WORKERS_AI_TIMEOUT_MS: '  ' })).toBe(WORKERS_AI_DEFAULT_TIMEOUT_MS);
     expect(resolveWorkersAiTimeoutMs({ JURYPRESS_WORKERS_AI_TIMEOUT_MS: '120000' })).toBe(120000);
+  });
+
+  it('refuses a setting it cannot read instead of guessing at it', () => {
+    // parseInt would read "15m" as 15 ms and "32k" as 32 tokens. A typo must not become a
+    // 32-token ceiling that truncates every article, so an unreadable value is an error.
+    for (const bad of ['15m', 'soon', '-5', '0', '1e6', '1_000', '900,000', '3.5']) {
+      expect(() => resolveWorkersAiTimeoutMs({ JURYPRESS_WORKERS_AI_TIMEOUT_MS: bad }))
+        .toThrow(/JURYPRESS_WORKERS_AI_TIMEOUT_MS must be a positive integer/);
+    }
+    for (const bad of ['32k', '32,000', '32_000', '3.2e4', 'lots']) {
+      expect(() => resolveMaxCompletionTokens({}, { JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS: bad }))
+        .toThrow(/JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS must be a positive integer/);
+    }
+    // Larger than a timer can hold: it would overflow and fire at once.
+    expect(() => resolveWorkersAiTimeoutMs({ JURYPRESS_WORKERS_AI_TIMEOUT_MS: '3000000000' }))
+      .toThrow(/no greater than 2147483647/);
+  });
+
+  it('fails before sending anything when a setting is unreadable', async () => {
+    const { calls, transport } = transportWith(
+      [streamedAnswer('{"ok":true}')],
+      { ...ENV, JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS: '32k' }
+    );
+    const error = await transport.generate(REQUEST).catch(e => e);
+    expect(error).toBeInstanceOf(WorkersAiTransportError);
+    expect(error.category).toBe('INVALID_CONFIGURATION');
+    expect(error.attemptCount).toBe(0);
+    expect(calls).toHaveLength(0);
   });
 
   it('never lets an answer-sized bound starve the reasoning that precedes the answer', () => {
@@ -679,12 +760,16 @@ describe('request bounds', () => {
     // tokens would otherwise get a model that thinks for 4,096 tokens and answers nothing.
     expect(resolveMaxCompletionTokens({}, {})).toBe(WORKERS_AI_DEFAULT_MAX_OUTPUT_TOKENS);
     expect(resolveMaxCompletionTokens({ maxOutputTokens: 4096 }, {})).toBe(WORKERS_AI_DEFAULT_MAX_OUTPUT_TOKENS);
-    // A caller that asks for more than the ceiling gets what it asked for.
+    // A caller that asks for more than the default gets what it asked for.
     expect(resolveMaxCompletionTokens({ maxOutputTokens: 48000 }, {})).toBe(48000);
-    // And the ceiling itself is an operator setting, not a constant.
-    expect(resolveMaxCompletionTokens({}, { JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS: '16000' })).toBe(16000);
-    expect(resolveMaxCompletionTokens({}, { JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS: 'lots' }))
-      .toBe(WORKERS_AI_DEFAULT_MAX_OUTPUT_TOKENS);
+  });
+
+  it('treats the operator ceiling as a ceiling no caller can exceed', () => {
+    // It is the one way to keep a request inside a model's output limit.
+    const env = { JURYPRESS_WORKERS_AI_MAX_OUTPUT_TOKENS: '16000' };
+    expect(resolveMaxCompletionTokens({}, env)).toBe(16000);
+    expect(resolveMaxCompletionTokens({ maxOutputTokens: 4096 }, env)).toBe(16000);
+    expect(resolveMaxCompletionTokens({ maxOutputTokens: 48000 }, env)).toBe(16000);
   });
 
   it('streams unless explicitly told not to', () => {
@@ -694,5 +779,323 @@ describe('request bounds', () => {
     expect(resolveWorkersAiStreaming({ JURYPRESS_WORKERS_AI_STREAM: 'false' })).toBe(false);
     expect(resolveWorkersAiStreaming({ JURYPRESS_WORKERS_AI_STREAM: '0' })).toBe(false);
     expect(resolveWorkersAiStreaming({ JURYPRESS_WORKERS_AI_STREAM: 'OFF' })).toBe(false);
+  });
+});
+
+/** An SSE body that delivers `events` and then stays open until the request is aborted. */
+function openEndedResponse(events: string[], headers: Record<string, string> = { 'content-type': 'text/event-stream' }) {
+  return (init: RequestInit): Promise<Response> => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(events.join('')));
+        init.signal?.addEventListener('abort', () => {
+          try { controller.error(new DOMException('aborted', 'AbortError')); } catch { /* already closed */ }
+        });
+      }
+    });
+    return Promise.resolve(new Response(stream, { status: 200, headers }));
+  };
+}
+
+/** An SSE body that delivers `events` and then fails the read, as a reset connection does. */
+function resetAfter(events: string[]): Response {
+  let sent = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (!sent) {
+        sent = true;
+        controller.enqueue(new TextEncoder().encode(events.join('')));
+        return;
+      }
+      controller.error(new TypeError('terminated'));
+    }
+  });
+  return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
+const ANSWER = '{"judges":[{"name":"A"}]}';
+const answerEvents = (finishReason = 'stop') => [
+  chunkEvent({ content: '{"judges":[{"na' }),
+  chunkEvent({ content: 'me":"A"}]}' }),
+  finishEvent(finishReason)
+];
+const USAGE = usageEvent({ prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 });
+
+describe('a fragment is never returned as a response', () => {
+  const partial = chunkEvent({ content: '{"judges":[{"name":"A"}' });
+
+  it('fails a stream the server ended without a finish reason, and does not ask again', async () => {
+    // The end-of-stream marker is not proof of a whole answer: a server can close a stream it
+    // gave up on as politely as one it finished. And a server that ends every stream this way
+    // would end the next one this way too, so the attempts are not spent finding that out.
+    const { calls, transport } = transportWith([sseResponse([partial, DONE]), streamedAnswer(ANSWER)]);
+    const error = await transport.generate(REQUEST).catch(e => e);
+
+    expect(error).toBeInstanceOf(WorkersAiTransportError);
+    expect(error.category).toBe('STREAM_ENDED_WITHOUT_FINISH_REASON');
+    expect(error.message).toContain('JURYPRESS_WORKERS_AI_STREAM=false');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('fails a stream that reports an error in any of the shapes a server might use', async () => {
+    const shapes = [
+      `data: ${JSON.stringify({ object: 'error', message: 'engine died', code: 500 })}\n\n`,
+      `event: error\ndata: ${JSON.stringify({ message: 'upstream timeout' })}\n\n`,
+      'event: error\ndata: upstream timeout\n\n',
+      `data: ${JSON.stringify({ errors: [{ code: 3040, message: 'Capacity temporarily exceeded' }] })}\n\n`,
+      `data: ${JSON.stringify({ success: false })}\n\n`
+    ];
+    for (const shape of shapes) {
+      const { calls, transport } = transportWith([sseResponse([partial, shape, DONE]), streamedAnswer(ANSWER)]);
+      const result = await transport.generate(REQUEST);
+      // The fragment was discarded and the provider asked again — a provider-side failure.
+      expect(calls).toHaveLength(2);
+      expect(result.rawResponse).toBe(ANSWER);
+      expect(result.attemptCount).toBe(2);
+    }
+  });
+
+  it('fails a stream whose finish reason says the generation failed', async () => {
+    for (const reason of ['error', 'ERROR', 'failed', 'cancelled', 'aborted', 'timeout']) {
+      const { calls, transport } = transportWith([sseResponse([partial, finishEvent(reason), DONE]), streamedAnswer(ANSWER)]);
+      const result = await transport.generate(REQUEST);
+      expect(calls).toHaveLength(2);
+      expect(result.rawResponse).toBe(ANSWER);
+    }
+    const always = transportWith([() => Promise.resolve(sseResponse([partial, finishEvent('error'), DONE]))]);
+    const error = await always.transport.generate({ ...REQUEST, maxAttempts: { primary: 2, fallback: 0 } }).catch(e => e);
+    expect(error.category).toBe('PROVIDER_ERROR_IN_RESPONSE');
+    expect(error.attemptCount).toBe(2);
+  });
+
+  it('applies the same rule to a buffered body', () => {
+    const failed = readWorkersAiCompletionBody(JSON.stringify({
+      choices: [{ message: { content: '{"judges":[' }, finish_reason: 'error' }]
+    }));
+    expect(failed.complete).toBe(false);
+    expect(failed.apiError).not.toBeNull();
+  });
+
+  it('does not let a finish reason redeem a stream that already reported an error', async () => {
+    const mixed = sseResponse([
+      partial,
+      `data: ${JSON.stringify({ error: { message: 'shard lost' } })}\n\n`,
+      finishEvent('stop'),
+      DONE
+    ]);
+    const { calls, transport } = transportWith([mixed, streamedAnswer(ANSWER)]);
+    await transport.generate(REQUEST);
+    expect(calls).toHaveLength(2);
+
+    // And the reader itself never calls such a stream whole, for an error or an unreadable event.
+    for (const fault of [`data: ${JSON.stringify({ error: { message: 'shard lost' } })}\n\n`, 'data: {not json\n\n']) {
+      const accumulator = new WorkersAiStreamAccumulator();
+      for (const event of [partial, fault, finishEvent('stop'), DONE]) accumulator.push(event);
+      expect(accumulator.answered).toBe(false);
+      expect(accumulator.finish().complete).toBe(false);
+    }
+  });
+
+  it('times out a body that stops arriving before the model finished', async () => {
+    const { calls, transport } = transportWith(
+      [openEndedResponse([partial])],
+      { ...ENV, JURYPRESS_WORKERS_AI_TIMEOUT_MS: '30' }
+    );
+    const error = await transport.generate({ ...REQUEST, maxAttempts: { primary: 1, fallback: 0 } }).catch(e => e);
+    expect(error.category).toBe('TIMEOUT');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('treats a success status with no body as a protocol failure', async () => {
+    const empty = new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    const { transport } = transportWith([empty]);
+    const error = await transport.generate({ ...REQUEST, maxAttempts: { primary: 1, fallback: 0 } }).catch(e => e);
+    expect(error.category).toBe('RESPONSE_PROTOCOL_ERROR');
+  });
+});
+
+describe('a response that was obtained is never thrown away', () => {
+  // Each of these is a connection misbehaving AFTER the model reported its finish reason. The
+  // answer is whole; discarding it would call the model again for a response already in hand.
+
+  it('stops reading at the end-of-stream marker even if the server keeps the connection open', async () => {
+    const { calls, transport } = transportWith(
+      [openEndedResponse([...answerEvents(), USAGE, DONE])],
+      { ...ENV, JURYPRESS_WORKERS_AI_TIMEOUT_MS: '5000' }
+    );
+    const startedAt = Date.now();
+    const result = await transport.generate(REQUEST);
+
+    expect(result.rawResponse).toBe(ANSWER);
+    expect(result.tokenUsage.totalTokens).toBe(15);
+    expect(calls).toHaveLength(1);
+    expect(Date.now() - startedAt).toBeLessThan(2000);
+  });
+
+  it('waits only a grace period for the trailer when the marker never comes', async () => {
+    const { calls, fetchImpl } = scriptedFetch([openEndedResponse(answerEvents())]);
+    const transport = new WorkersAiTransport({
+      env: { ...ENV, JURYPRESS_WORKERS_AI_TIMEOUT_MS: '5000' }, fetchImpl, postAnswerGraceMs: 25
+    });
+    const startedAt = Date.now();
+    const result = await transport.generate(REQUEST);
+
+    expect(result.rawResponse).toBe(ANSWER);
+    expect(result.transportMetadata.finishReason).toBe('stop');
+    expect(calls).toHaveLength(1);
+    expect(Date.now() - startedAt).toBeLessThan(2000);
+  });
+
+  it('keeps the answer when the attempt times out after the model finished', async () => {
+    const { calls, fetchImpl } = scriptedFetch([openEndedResponse(answerEvents())]);
+    const transport = new WorkersAiTransport({
+      env: { ...ENV, JURYPRESS_WORKERS_AI_TIMEOUT_MS: '30' }, fetchImpl, postAnswerGraceMs: 60_000
+    });
+    const result = await transport.generate(REQUEST);
+    expect(result.rawResponse).toBe(ANSWER);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('keeps the answer when the connection is reset before the marker', async () => {
+    const { calls, transport } = transportWith([resetAfter(answerEvents()), streamedAnswer('{"second":true}')]);
+    const result = await transport.generate(REQUEST);
+
+    expect(result.rawResponse).toBe(ANSWER);
+    expect(result.attemptCount).toBe(1);
+    // The tally was lost with the connection, and is reported as unknown rather than invented.
+    expect(result.tokenUsage.totalTokens).toBeNull();
+    expect(calls).toHaveLength(1);
+  });
+
+  it('keeps the answer when the stream ends inside the trailing usage event', async () => {
+    const truncatedTrailer = USAGE.slice(0, 40);
+    const { calls, transport } = transportWith([sseResponse([...answerEvents(), truncatedTrailer]), streamedAnswer('{"second":true}')]);
+    const result = await transport.generate(REQUEST);
+    expect(result.rawResponse).toBe(ANSWER);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('ignores whatever follows the finish reason except the usage tally', async () => {
+    const noisy = sseResponse([
+      ...answerEvents(),
+      'data: {not json\n\n',
+      `data: ${JSON.stringify({ error: { message: 'late complaint' } })}\n\n`,
+      chunkEvent({ content: 'LATE' }),
+      USAGE,
+      DONE
+    ]);
+    const { calls, transport } = transportWith([noisy]);
+    const result = await transport.generate(REQUEST);
+    expect(result.rawResponse).toBe(ANSWER);
+    expect(result.tokenUsage.totalTokens).toBe(15);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('still discards a connection that is reset before the model finished', async () => {
+    const { calls, transport } = transportWith([
+      resetAfter([chunkEvent({ content: '{"judges":[' })]),
+      streamedAnswer(ANSWER)
+    ]);
+    const result = await transport.generate(REQUEST);
+    expect(result.rawResponse).toBe(ANSWER);
+    expect(result.attemptCount).toBe(2);
+    expect(calls).toHaveLength(2);
+  });
+});
+
+describe('the body decides its own framing', () => {
+  const events = [...answerEvents(), USAGE, DONE];
+  const sseWith = (headers: Record<string, string>) =>
+    new Response(new TextEncoder().encode(events.join('')), { status: 200, headers });
+
+  it('reads an event stream whatever the Content-Type header says', async () => {
+    // A proxy can relabel or drop the header on a perfectly good stream. Rejecting it would
+    // discard a complete answer and ask for another.
+    for (const headers of [{ 'content-type': 'Text/Event-Stream; charset=utf-8' }, { 'content-type': 'text/plain' }, {}]) {
+      const { calls, transport } = transportWith([sseWith(headers as Record<string, string>)]);
+      const result = await transport.generate(REQUEST);
+      expect(result.rawResponse).toBe(ANSWER);
+      expect(result.transportMetadata.streamed).toBe(true);
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  it('reads a JSON document as one even when it is labelled as a stream', async () => {
+    const mislabelled = new Response(
+      `\n  ${JSON.stringify({ model: MODEL, choices: [{ message: { content: ANSWER }, finish_reason: 'stop' }] })}`,
+      { status: 200, headers: { 'content-type': 'text/event-stream' } }
+    );
+    const { transport } = transportWith([mislabelled]);
+    const result = await transport.generate(REQUEST);
+    expect(result.rawResponse).toBe(ANSWER);
+    expect(result.transportMetadata.streamed).toBe(false);
+  });
+
+  it('ignores an event with an empty data field, as the SSE specification requires', () => {
+    const accumulator = new WorkersAiStreamAccumulator();
+    accumulator.push('data:\n\n');
+    accumulator.push('data: \n\n');
+    for (const event of events) accumulator.push(event);
+    expect(accumulator.finish()).toMatchObject({ content: ANSWER, complete: true, ended: true, malformed: false });
+  });
+
+  it('never follows a redirect', async () => {
+    const { calls, transport } = transportWith([streamedAnswer(ANSWER)]);
+    await transport.generate(REQUEST);
+    expect(calls[0].init.redirect).toBe('error');
+  });
+});
+
+describe('nothing the provider sends can smuggle a secret or a log line into the error', () => {
+  it('redacts the account identifier whatever case the API echoes it in', async () => {
+    const upper = ACCOUNT_ID.toUpperCase();
+    const { calls, transport } = transportWith(
+      [errorResponse(404, 7003, `Could not route to /client/v4/accounts/${ACCOUNT_ID}/ai, also ${upper}`)],
+      { ...ENV, CLOUDFLARE_ACCOUNT_ID: upper }
+    );
+    const error = await transport.generate(REQUEST).catch(e => e);
+
+    // The URL is built from the canonical lower-case form.
+    expect(calls[0].url).toContain(`/accounts/${ACCOUNT_ID}/`);
+    expect(error.message.toLowerCase()).not.toContain(ACCOUNT_ID);
+    expect(error.message).toContain('[redacted]');
+  });
+
+  it('prints an error code only when it looks like one', async () => {
+    const hostile = [
+      `${API_TOKEN}`,
+      'E1\n::warning::forged annotation',
+      'x'.repeat(200)
+    ];
+    for (const code of hostile) {
+      const { transport } = transportWith([jsonResponse(400, { error: { code, message: 'bad request' } })]);
+      const error = await transport.generate(REQUEST).catch(e => e);
+      expect(error.message).not.toContain(API_TOKEN);
+      expect(error.message).not.toContain('\n');
+      expect(error.message).not.toContain('::warning::');
+      expect(error.message).not.toContain('code ');
+    }
+    const plain = transportWith([jsonResponse(400, { error: { code: 'model_not_found', message: 'nope' } })]);
+    const error = await plain.transport.generate(REQUEST).catch(e => e);
+    expect(error.message).toContain('code model_not_found');
+  });
+
+  it('collapses a multi-line provider message onto one line', async () => {
+    const { transport } = transportWith([errorResponse(400, 8000, 'first line\n::error::second line')]);
+    const error = await transport.generate(REQUEST).catch(e => e);
+    expect(error.message).not.toContain('\n');
+  });
+
+  it('reports an HTTP status only when the status was the failure', async () => {
+    // A cut stream arrived under a 200. Callers that summarise failures by status would file
+    // it as "HTTP 200", so the status is left unset and the category speaks instead.
+    const cut = transportWith([() => Promise.resolve(sseResponse([chunkEvent({ content: 'partial' })]))]);
+    const cutError = await cut.transport.generate({ ...REQUEST, maxAttempts: { primary: 1, fallback: 0 } }).catch(e => e);
+    expect(cutError.category).toBe('STREAM_INTERRUPTED');
+    expect(cutError.status).toBeUndefined();
+
+    const denied = transportWith([errorResponse(403, 5018, 'Account not allowed')]);
+    const deniedError = await denied.transport.generate(REQUEST).catch(e => e);
+    expect(deniedError.status).toBe(403);
   });
 });

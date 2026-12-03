@@ -103,7 +103,8 @@ function parseArgs(argv: string[]): ShadowArgs {
  */
 function assertNoSecretsInArtifact(name: string, serialized: string): void {
   for (const key of SECRET_ENV_VARS) {
-    const value = process.env[key];
+    // Trimmed for the same reason the record store trims: it is the form a transport sends.
+    const value = process.env[key]?.trim();
     if (!value || value.length < 12) continue;
     if (serialized.includes(value)) {
       throw new Error(`[Shadow] Refusing to write ${name}: it contains the value of ${key}.`);
