@@ -3,7 +3,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createEditorialFixture } from '../fixtures/refined-review';
-import { generateAndPersist } from '../../src/lib/generation/pipeline';
+import { generateAndPersist, validateAndPersist } from '../../src/lib/generation/pipeline';
+import { buildReviewFromRecord } from '../../src/lib/generation/build-review';
 import { assertNoSecrets, readRecord, recordsDir } from '../../src/lib/generation/record-store';
 import { mapEvidence } from '../../src/lib/evaluation/evidence-mapper';
 import { Evaluator } from '../../src/lib/evaluation/evaluator';
@@ -178,6 +179,183 @@ describe('Workers AI provider — response-first persistence', () => {
     expect(stored.generation.status).toBe('succeeded');
     // Exactly one request. A defective response never triggered a second.
     expect(requests).toHaveLength(1);
+  });
+
+  it('judges a fenced article as the article it is, and stores the fence it arrived in', async () => {
+    // What happened in production on 2026-12-03: a complete, pretty-printed document between
+    // a ```json line and a closing fence. It was excluded as unparseable on a green run, and
+    // every later run would have been too.
+    const fenced = '```json\n' + JSON.stringify(fixture.generatedOutput, null, 2) + '\n```';
+    await generate(transportAnswering([() => sseAnswer(fenced)]));
+    const stored = readRecord(contentRoot, RUN_KEY)!;
+
+    // Verbatim still means verbatim: the wrapper is on disk, exactly as the model sent it.
+    expect(stored.generation.rawResponse).toBe(fenced);
+    // The document inside is the record's original content, not null.
+    expect(stored.generation.originalContent).toEqual(fixture.generatedOutput);
+    expect(stored.editorial.currentContent).toEqual(fixture.generatedOutput);
+    // And the record says how it was read.
+    expect(stored.generation.provider?.transportMetadata).toMatchObject({
+      fencedJsonDetected: true, fenceUnwrapped: true, structuralRecovery: null
+    });
+    expect(requests).toHaveLength(1);
+
+    // The validator now judges the article. Whatever it decides, it decides on the content —
+    // the same verdict the identical document gets without a fence.
+    const judge = (runKey: string) => {
+      validateAndPersist({ contentRoot, recordId: runKey, evidences: fixture.context.evidences as any });
+      const record = readRecord(contentRoot, runKey)!;
+      return { status: record.quality.status, errors: record.quality.errors.map(e => e.code).sort() };
+    };
+    const fencedVerdict = judge(RUN_KEY);
+    expect(fencedVerdict.errors).not.toContain('RESPONSE_PARSE_FAILED');
+
+    const plainRunKey = 'season-2-2026-12-04-daily';
+    await generateAndPersist({
+      contentRoot,
+      runKey: plainRunKey,
+      candidate: CANDIDATE as any,
+      evidences: fixture.context.evidences as any,
+      slug: 'editorial-product-plain',
+      promptVersion: '4.4.0',
+      evaluator: new Evaluator({
+        transport: transportAnswering([() => sseAnswer(JSON.stringify(fixture.generatedOutput))])
+      })
+    });
+    expect(readRecord(contentRoot, plainRunKey)!.generation.provider?.transportMetadata)
+      .toMatchObject({ fencedJsonDetected: false, fenceUnwrapped: false });
+    expect(fencedVerdict).toEqual(judge(plainRunKey));
+  });
+
+  it('still excludes a fenced document that arrives with prose around it', async () => {
+    // Taking the document out of this answer would mean discarding text the model wrote. It
+    // stays what it was before: stored, unparsed, and a quality failure on a green run.
+    const wrapped = 'Here is the review you asked for.\n```json\n'
+      + JSON.stringify(fixture.generatedOutput) + '\n```';
+    await generate(transportAnswering([() => sseAnswer(wrapped)]));
+    const stored = readRecord(contentRoot, RUN_KEY)!;
+
+    expect(stored.generation.rawResponse).toBe(wrapped);
+    expect(stored.generation.originalContent).toBeNull();
+    expect(stored.generation.provider?.transportMetadata).toMatchObject({
+      fencedJsonDetected: true, fenceUnwrapped: false
+    });
+
+    validateAndPersist({ contentRoot, recordId: RUN_KEY, evidences: fixture.context.evidences as any });
+    const judged = readRecord(contentRoot, RUN_KEY)!;
+    expect(judged.quality.status).toBe('failed');
+    expect(judged.quality.errors.map(e => e.code)).toEqual(['RESPONSE_PARSE_FAILED']);
+  });
+
+  describe('a record that can be published', () => {
+    // The review schema states the generation call in Gemini's terms — which credential route
+    // answered, and that thinking was pinned HIGH. A single-credential provider's record says
+    // neither, on purpose, and until the builder translated the two values every such article
+    // was excluded as PUBLISHED_CONTENT_NOT_BUILDABLE the moment it parsed.
+    const build = (record: any) => buildReviewFromRecord({
+      record,
+      collectionResult: fixture.context as any,
+      seasonConfig: { season: 2 },
+      date: new Date('2026-12-03T00:00:00.000Z')
+    });
+
+    async function generatedRecord() {
+      await generate(transportAnswering([() => sseAnswer(JSON.stringify(fixture.generatedOutput))]));
+      return readRecord(contentRoot, RUN_KEY)!;
+    }
+
+    it('builds a review from a Workers AI record, and leaves the record saying what it said', async () => {
+      const record = await generatedRecord();
+      // The record keeps the provider-neutral truth.
+      expect(record.generation.route?.successfulRoute).toBeNull();
+      expect(record.generation.route?.thinkingLevel).toBe('high');
+
+      const review = build(record);
+      expect(review.model).toBe(MODEL);
+      expect(review.generation_route).toEqual({
+        successful_route: 'primary', failover_used: false,
+        primary_attempts: 1, fallback_attempts: 0, total_attempts: 1
+      });
+      expect(review.generation_metadata.thinking_level).toBe('HIGH');
+      expect(review.generation_metadata.successful_route).toBe('primary');
+      // The stream reported 9000 completion tokens of which 4000 were reasoning. Published
+      // unseparated, the parts would exceed the total and the review would not build at all.
+      expect(review.generation_metadata.token_usage).toEqual({
+        input_tokens: 19000, output_tokens: 5000, thinking_tokens: 4000,
+        total_tokens: 28000, cached_input_tokens: null
+      });
+
+      // Building is read-only: nothing was written back onto the record.
+      const after = readRecord(contentRoot, RUN_KEY)!;
+      expect(after.generation.route?.successfulRoute).toBeNull();
+      expect(after.generation.route?.thinkingLevel).toBe('high');
+    });
+
+    it('lets the validator reach a verdict on the article instead of on its provenance', async () => {
+      await generatedRecord();
+      validateAndPersist({
+        contentRoot,
+        recordId: RUN_KEY,
+        evidences: fixture.context.evidences as any,
+        buildPublishedContent: content => {
+          buildReviewFromRecord({
+            record: readRecord(contentRoot, RUN_KEY)!,
+            collectionResult: fixture.context as any,
+            seasonConfig: { season: 2 },
+            date: new Date('2026-12-03T00:00:00.000Z'),
+            content
+          });
+        }
+      });
+      const judged = readRecord(contentRoot, RUN_KEY)!;
+      expect(judged.quality.errors.map(e => e.code)).not.toContain('PUBLISHED_CONTENT_NOT_BUILDABLE');
+      expect(judged.quality.status).toBe('passed');
+    });
+
+    it('builds a review from a Claude record the same way', async () => {
+      const record: any = structuredClone(await generatedRecord());
+      record.generation.provider.name = 'anthropic-claude-code';
+      const review = build(record);
+      expect(review.generation_route.successful_route).toBe('primary');
+      expect(review.generation_metadata.thinking_level).toBe('HIGH');
+    });
+
+    it('does not translate a thinking level below the pinned one', async () => {
+      // "Pinned HIGH" is a gate, not a label. A generation that ran lower must not publish,
+      // whichever provider ran it.
+      // Only the exact neutral spelling is translated; anything else is not this code's value.
+      for (const level of ['low', 'medium', 'LOW', 'High', null]) {
+        const record: any = structuredClone(await generatedRecord());
+        record.generation.route.thinkingLevel = level;
+        expect(() => build(record), String(level)).toThrow();
+        fs.rmSync(path.join(recordsDir(contentRoot), `${RUN_KEY}.json`));
+      }
+    });
+
+    it('does not invent a route for Gemini, which has two and must say which one answered', async () => {
+      const record: any = structuredClone(await generatedRecord());
+      record.generation.provider.name = 'gemini';
+      record.generation.route.thinkingLevel = 'HIGH';
+      expect(() => build(record)).toThrow();
+
+      // With a route, the same Gemini record builds — so the refusal above is about the route.
+      record.generation.route.successfulRoute = 'fallback';
+      expect(build(record).generation_route.successful_route).toBe('fallback');
+
+      // A record with no provider block predates provider selection and is Gemini's too.
+      delete record.generation.provider;
+      record.generation.route.successfulRoute = null;
+      expect(() => build(record)).toThrow();
+    });
+
+    it('does not translate the neutral level for Gemini either', async () => {
+      const record: any = structuredClone(await generatedRecord());
+      record.generation.provider.name = 'gemini';
+      record.generation.route.successfulRoute = 'primary';
+      // `high` is not Gemini's spelling. A Gemini record carrying it is a record something
+      // went wrong with, and the schema is what notices.
+      expect(() => build(record)).toThrow();
+    });
   });
 
   it('writes no record at all when no response was obtained', async () => {

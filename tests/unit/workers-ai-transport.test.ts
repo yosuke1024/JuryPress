@@ -271,6 +271,7 @@ describe('a streamed response is reassembled verbatim', () => {
       reasoningEffort: 'high',
       maxCompletionTokens: WORKERS_AI_DEFAULT_MAX_OUTPUT_TOKENS,
       fencedJsonDetected: false,
+      fenceUnwrapped: false,
       structuralRecovery: null
     });
   });
@@ -362,16 +363,31 @@ describe('content never drives a retry', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('does not unwrap a code fence, and records that there was one', async () => {
-    // Strict parsing is identical for every provider on purpose: forgiving a fence here would
-    // hide a difference in output discipline rather than measure it.
+  it('reads a document out of a fence that wraps the whole answer, and records that it did', async () => {
+    // The model is told not to fence and one fenced a production article anyway. The stored
+    // response stays exactly what arrived; only the parse looks inside the wrapper.
     const fenced = '```json\n{"ok":true}\n```';
     const { calls, transport } = transportWith([streamedAnswer(fenced)]);
     const result = await transport.generate(REQUEST);
 
     expect(result.rawResponse).toBe(fenced);
+    expect(result.parsed).toEqual({ ok: true });
+    expect(result.transportMetadata.fencedJsonDetected).toBe(true);
+    expect(result.transportMetadata.fenceUnwrapped).toBe(true);
+    expect(result.transportMetadata.structuralRecovery).toBeNull();
+    expect(calls).toHaveLength(1);
+  });
+
+  it('does not take a fenced document out of an answer that has prose around it', async () => {
+    // Detected, recorded, and left unparsed: discarding the prose is not the transport's call.
+    const wrapped = 'Here is the review:\n```json\n{"ok":true}\n```\nHope this helps!';
+    const { calls, transport } = transportWith([streamedAnswer(wrapped)]);
+    const result = await transport.generate(REQUEST);
+
+    expect(result.rawResponse).toBe(wrapped);
     expect(result.parsed).toBeNull();
     expect(result.transportMetadata.fencedJsonDetected).toBe(true);
+    expect(result.transportMetadata.fenceUnwrapped).toBe(false);
     expect(calls).toHaveLength(1);
   });
 
@@ -682,15 +698,84 @@ describe('metadata is read, never invented', () => {
       prompt_tokens: 19000,
       completion_tokens: 9000,
       total_tokens: 28000,
-      prompt_tokens_details: { cached_tokens: 1200 },
-      completion_tokens_details: { reasoning_tokens: 4000 }
+      prompt_tokens_details: { cached_tokens: 1200 }
     })).toEqual({
       inputTokens: 19000,
       outputTokens: 9000,
-      thinkingTokens: 4000,
+      thinkingTokens: null,
       totalTokens: 28000,
       cachedInputTokens: 1200
     });
+  });
+
+  it('separates the reasoning tokens from the answer tokens when the total proves they overlap', () => {
+    // The chat-completion convention: completion_tokens already contains the reasoning tokens.
+    // 19000 + 9000 = 28000, so the 4000 cannot be additional — the answer was 5000 tokens.
+    // Stored unseparated, the parts sum to 32000 against a total of 28000, and the published
+    // review's token check rejects the article.
+    const usage = readWorkersAiTokenUsage({
+      prompt_tokens: 19000,
+      completion_tokens: 9000,
+      total_tokens: 28000,
+      completion_tokens_details: { reasoning_tokens: 4000 }
+    });
+    expect(usage).toEqual({
+      inputTokens: 19000,
+      outputTokens: 5000,
+      thinkingTokens: 4000,
+      totalTokens: 28000,
+      cachedInputTokens: null
+    });
+    expect(usage.inputTokens! + usage.outputTokens! + usage.thinkingTokens!).toBe(usage.totalTokens);
+  });
+
+  it('leaves the counts alone when the reasoning tokens are reported separately', () => {
+    // 19000 + 5000 + 4000 = 28000: the parts already add up, so there is nothing to separate.
+    expect(readWorkersAiTokenUsage({
+      prompt_tokens: 19000,
+      completion_tokens: 5000,
+      total_tokens: 28000,
+      completion_tokens_details: { reasoning_tokens: 4000 }
+    })).toMatchObject({ outputTokens: 5000, thinkingTokens: 4000, totalTokens: 28000 });
+  });
+
+  it('does not separate anything it cannot prove from the numbers', () => {
+    // No total: whether the reasoning tokens are inside the completion count is unknowable.
+    expect(readWorkersAiTokenUsage({
+      prompt_tokens: 19000, completion_tokens: 9000,
+      completion_tokens_details: { reasoning_tokens: 4000 }
+    })).toMatchObject({ outputTokens: 9000, thinkingTokens: 4000, totalTokens: null });
+    // No prompt count: same.
+    expect(readWorkersAiTokenUsage({
+      completion_tokens: 9000, total_tokens: 28000,
+      completion_tokens_details: { reasoning_tokens: 4000 }
+    })).toMatchObject({ outputTokens: 9000, thinkingTokens: 4000 });
+    // More reasoning than completion: not the convention this understands, so not touched.
+    expect(readWorkersAiTokenUsage({
+      prompt_tokens: 100, completion_tokens: 50, total_tokens: 150,
+      completion_tokens_details: { reasoning_tokens: 80 }
+    })).toMatchObject({ outputTokens: 50, thinkingTokens: 80 });
+    // Zero reasoning tokens: nothing to take away.
+    expect(readWorkersAiTokenUsage({
+      prompt_tokens: 100, completion_tokens: 50, total_tokens: 150,
+      completion_tokens_details: { reasoning_tokens: 0 }
+    })).toMatchObject({ outputTokens: 50, thinkingTokens: 0 });
+  });
+
+  it('keeps the completion count the API reported next to the separated one', async () => {
+    const { transport } = transportWith([sseResponse([
+      chunkEvent({ role: 'assistant', content: '{"ok":true}' }),
+      finishEvent('stop'),
+      usageEvent({
+        prompt_tokens: 19000, completion_tokens: 9000, total_tokens: 28000,
+        completion_tokens_details: { reasoning_tokens: 4000 }
+      }),
+      DONE
+    ])]);
+    const result = await transport.generate(REQUEST);
+    expect(result.tokenUsage.outputTokens).toBe(5000);
+    expect(result.tokenUsage.thinkingTokens).toBe(4000);
+    expect(result.transportMetadata.completionTokensReported).toBe(9000);
   });
 
   it('keeps unreported token counts null rather than zero', () => {
