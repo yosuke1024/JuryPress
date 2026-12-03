@@ -14,7 +14,9 @@ import type { LlmGenerationRequest, LlmTransport, RawTransportResult } from '../
  *     provider nobody can prove they used.
  */
 
-function fakeResult(provider: 'gemini' | 'anthropic-claude-code'): RawTransportResult {
+type Provider = 'gemini' | 'anthropic-claude-code' | 'cloudflare-workers-ai';
+
+function fakeResult(provider: Provider): RawTransportResult {
   return {
     rawResponse: '{"ok":true}',
     parsed: { ok: true },
@@ -34,7 +36,7 @@ function fakeResult(provider: 'gemini' | 'anthropic-claude-code'): RawTransportR
 class RecordingTransport implements LlmTransport {
   public calls: LlmGenerationRequest[] = [];
   constructor(
-    public readonly provider: 'gemini' | 'anthropic-claude-code',
+    public readonly provider: Provider,
     private readonly behaviour: 'succeed' | 'fail' = 'succeed'
   ) {}
   async generate(request: LlmGenerationRequest): Promise<RawTransportResult> {
@@ -45,7 +47,7 @@ class RecordingTransport implements LlmTransport {
 }
 
 describe('no provider can rescue another', () => {
-  it('keeps the two transports structurally unaware of each other', () => {
+  it('keeps the transports structurally unaware of each other', () => {
     // A fallback cannot be added by accident if neither module can reach the other's code. Prose
     // may compare them — the design is explained by contrast — but neither may import or call
     // the other, which is what an actual fallback would require.
@@ -64,6 +66,18 @@ describe('no provider can rescue another', () => {
     expect(claudeSource).not.toContain('generateWithFailover');
     expect(claudeSource).not.toContain('GoogleGenAI');
     expect(geminiSource).not.toContain('ClaudeCodeTransport');
+
+    // The same holds for the third transport, in every direction.
+    const workersAiImports = importsOf('src/lib/evaluation/workers-ai-transport.ts');
+    const workersAiSource = readFileSync('src/lib/evaluation/workers-ai-transport.ts', 'utf8');
+    expect(workersAiImports).not.toMatch(/gemini|claude/i);
+    expect(geminiImports).not.toMatch(/workers-ai/i);
+    expect(claudeImports).not.toMatch(/workers-ai/i);
+    expect(workersAiSource).not.toContain('generateWithFailover');
+    expect(workersAiSource).not.toContain('GoogleGenAI');
+    expect(workersAiSource).not.toContain('ClaudeCodeTransport');
+    expect(geminiSource).not.toContain('WorkersAiTransport');
+    expect(claudeSource).not.toContain('WorkersAiTransport');
   });
 
   it('leaves the factory with no failure path between providers', () => {
@@ -263,6 +277,12 @@ describe('recorded provenance is constrained and frozen', () => {
     const { SECRET_ENV_VARS } = await import('../../src/lib/generation/record-store');
     expect(SECRET_ENV_VARS).toContain('CLAUDE_CODE_OAUTH_TOKEN');
     expect(SECRET_ENV_VARS).toContain('ANTHROPIC_API_KEY');
+  });
+
+  it('guards the record against Cloudflare credential values', async () => {
+    const { SECRET_ENV_VARS } = await import('../../src/lib/generation/record-store');
+    expect(SECRET_ENV_VARS).toContain('CLOUDFLARE_WORKERS_AI_API_TOKEN');
+    expect(SECRET_ENV_VARS).toContain('CLOUDFLARE_ACCOUNT_ID');
   });
 });
 

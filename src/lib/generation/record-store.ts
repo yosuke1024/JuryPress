@@ -31,7 +31,10 @@ export const SECRET_ENV_VARS = [
   // environment is an additive allow-list and its metadata is assembled field by field — but
   // this guard exists precisely for the path nobody thought of.
   'CLAUDE_CODE_OAUTH_TOKEN',
-  'ANTHROPIC_API_KEY'
+  'ANTHROPIC_API_KEY',
+  // The Workers AI inference token. The transport's metadata is assembled field by field and
+  // its error text is redacted before it is logged; this is the same belt-and-braces guard.
+  'CLOUDFLARE_WORKERS_AI_API_TOKEN'
 ];
 
 /** Below this length a value is too short to be a credential and too likely to collide. */
@@ -83,7 +86,9 @@ export function sha256(text: string): string {
  */
 export function assertNoSecrets(serialized: string, env: NodeJS.ProcessEnv = process.env): void {
   for (const name of SECRET_ENV_VARS) {
-    const value = env[name];
+    // Trimmed, because that is the form a transport sends: a secret stored with a trailing
+    // newline would otherwise be searched for with the newline attached, and never found.
+    const value = env[name]?.trim();
     if (!value || value.length < MIN_SECRET_LENGTH) continue;
     if (serialized.includes(value)) {
       throw new Error(`[Record Store] Refusing to persist a record containing the value of ${name}.`);

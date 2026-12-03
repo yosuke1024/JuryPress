@@ -51,6 +51,13 @@ import { readRecentArticleOpenings } from '../src/lib/evaluation/recent-articles
  * redundant: either one alone would be enough, and neither is trusted on its own.
  */
 
+/** File-name prefix of the shadow side's response artifacts, per provider. */
+const RESPONSE_ARTIFACT_PREFIX: Record<LlmProvider, string> = {
+  gemini: 'gemini',
+  'anthropic-claude-code': 'claude',
+  'cloudflare-workers-ai': 'workers-ai'
+};
+
 interface ShadowArgs {
   runKey: string;
   outDir: string;
@@ -96,7 +103,8 @@ function parseArgs(argv: string[]): ShadowArgs {
  */
 function assertNoSecretsInArtifact(name: string, serialized: string): void {
   for (const key of SECRET_ENV_VARS) {
-    const value = process.env[key];
+    // Trimmed for the same reason the record store trims: it is the form a transport sends.
+    const value = process.env[key]?.trim();
     if (!value || value.length < 12) continue;
     if (serialized.includes(value)) {
       throw new Error(`[Shadow] Refusing to write ${name}: it contains the value of ${key}.`);
@@ -310,8 +318,11 @@ async function main() {
     fs.writeFileSync(target, serialized);
   };
 
-  write('claude-raw-response.txt', raw.rawResponse);
-  write('claude-result.json', raw.parsed);
+  // Named for the provider that produced them: an artifact is read by a human long after the
+  // run, and a Workers AI response in a file called `claude-…` would be a mislabelled exhibit.
+  const artifactPrefix = RESPONSE_ARTIFACT_PREFIX[raw.provider];
+  write(`${artifactPrefix}-raw-response.txt`, raw.rawResponse);
+  write(`${artifactPrefix}-result.json`, raw.parsed);
   write('validation-result.json', {
     quality: validated.quality.status,
     parsed: raw.parsed !== null,

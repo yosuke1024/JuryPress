@@ -114,7 +114,7 @@ export const ProviderProvenanceSchema = z.object({
    * time. Kept literal here so this schema stays free of lib imports; a unit test asserts it
    * still matches LLM_PROVIDERS.
    */
-  name: z.enum(['gemini', 'anthropic-claude-code']),
+  name: z.enum(['gemini', 'anthropic-claude-code', 'cloudflare-workers-ai']),
   /** The model identifier the run asked for. */
   requestedModel: z.string().nullable(),
   /** The model the provider reported serving; null when it reported none. */
@@ -135,8 +135,9 @@ export const ProviderProvenanceSchema = z.object({
   }).nullable().default(null),
   /**
    * Provider-specific provenance with no cross-provider meaning (Gemini's credential route,
-   * Claude Code's session id and turn count). Kept opaque on purpose: mapping these onto shared
-   * fields would invent equivalences between providers that do not have them.
+   * Claude Code's session id and turn count, Workers AI's finish reason). Kept opaque on
+   * purpose: mapping these onto shared fields would invent equivalences between providers that
+   * do not have them.
    */
   transportMetadata: z.record(z.unknown()).default({})
 });
