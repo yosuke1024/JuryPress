@@ -46,6 +46,15 @@ describe('shadow generation cannot reach production', () => {
     expect(source).toContain('SECRET_ENV_VARS');
   });
 
+  it('names the response artifacts for the provider that produced them', () => {
+    // The artifact outlives the run. A Workers AI response filed under `claude-…` would be
+    // read months later as something it is not.
+    expect(source).toContain("'anthropic-claude-code': 'claude'");
+    expect(source).toContain("'cloudflare-workers-ai': 'workers-ai'");
+    expect(source).toContain('`${artifactPrefix}-raw-response.txt`');
+    expect(source).not.toContain("write('claude-raw-response.txt'");
+  });
+
   it('writes every artifact under the validated output directory', () => {
     // The only write helper resolves against args.outDir; nothing else composes a write path.
     expect(source).toContain('path.join(args.outDir, name)');
