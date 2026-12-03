@@ -4,16 +4,28 @@
   "compatibility_date": "2026-07-14",
   "workers_dev": true,
 
-  "routes": [
-    {
-      "pattern": "pixapps.ai/jurypress",
-      "zone_name": "pixapps.ai"
-    },
-    {
-      "pattern": "pixapps.ai/jurypress/*",
-      "zone_name": "pixapps.ai"
-    }
-  ],
+  // ── Routes are NOT declared here, on purpose ───────────────────────────────────────────────
+  // The site is served at pixapps.ai/jurypress through two Workers Routes attached to this
+  // Worker in the Cloudflare dashboard (zone pixapps.ai):
+  //
+  //     pixapps.ai/jurypress
+  //     pixapps.ai/jurypress/*
+  //
+  // They are set once and do not change from one deploy to the next. Declaring them under
+  // "routes" makes every `wrangler deploy` re-send them to the routes API after the upload has
+  // already succeeded, and since 2026-09-19 that call is refused for the deploy token with a 403
+  // that Wrangler does not recover from (cloudflare/workers-sdk#15718, closed as not planned).
+  // The upload itself succeeded each time, but the command exited 1 — so every publish and
+  // diary run went red at its last step, and the state sync that follows a deploy never ran.
+  //
+  // With no routes here, a deploy uploads the assets and the Worker and stops; it neither
+  // creates nor removes a route. The consequences to keep in mind:
+  //   - "name" is what the dashboard routes point at. Renaming this Worker deploys to a new
+  //     Worker that nothing routes to, and the site silently stops updating.
+  //   - Changing the public path, or standing the site up in a new zone, means editing the
+  //     routes in the dashboard (Workers & Pages → jurypress → Settings → Domains & Routes).
+  //     No deploy will do it.
+  // tests/unit/wrangler-config.test.ts fails if routes are added back.
 
   "assets": {
     "directory": "./deploy",
