@@ -235,7 +235,8 @@ describe('model resolution', () => {
   it('keeps a Workers AI run on models Workers AI hosts', () => {
     // The same endpoint can route to third-party providers. Reaching one through a provider
     // named cloudflare-workers-ai would be a change of provider nothing recorded.
-    for (const model of ['openai/gpt-5', 'gpt-oss-120b', '@cf/', '@cf/openai', '@xx/a/b', '@cf/a/b c']) {
+    for (const model of ['openai/gpt-5', 'gpt-oss-120b', '@cf/', '@cf/openai', '@xx/a/b',
+      '@cf/a/b c', '@cf/a/b/c', '@cf/a/b\n@cf/c/d', '@cf/a/b;rm']) {
       expect(() => resolveGenerationModel('cloudflare-workers-ai', {
         JURYPRESS_GENERATION_MODEL: model
       })).toThrow(/not a Workers AI model identifier/);

@@ -232,7 +232,7 @@ export function authenticationModeFor(provider: LlmProvider): string {
 export const GEMINI_DEFAULT_MODEL = 'gemini-3.5-flash';
 
 /** Workers AI names every model it hosts `@cf/<author>/<model>` or `@hf/<author>/<model>`. */
-const WORKERS_AI_MODEL_ID_PATTERN = /^@(?:cf|hf)\/[^\s/]+\/\S+$/;
+const WORKERS_AI_MODEL_ID_PATTERN = /^@(?:cf|hf)\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 /**
  * Refuses a model identifier that cannot belong to the selected provider.
