@@ -311,11 +311,10 @@ export function resolveMappingModel(
 }
 
 /**
- * A non-throwing strict JSON parse. Identical for every provider on purpose: allowing one
- * transport to be more forgiving than another (unwrapping a code fence, say) would turn a
- * measurable difference in output discipline into an invisible one, and the whole point of this
- * migration is to measure exactly that. Deterministic recovery from a fenced response already
- * exists downstream, in the human-edit path (see generation/baseline.ts).
+ * A non-throwing strict JSON parse, and nothing more: it forgives nothing. The two narrow,
+ * recorded exceptions a response is allowed live in `parseWithStructuralRecovery`, which every
+ * provider that receives its schema as text goes through — so no transport is more forgiving
+ * than another.
  */
 export function strictParse(rawResponse: string): unknown | null {
   try {
@@ -334,11 +333,55 @@ export interface StructuralRecovery {
 export interface RecoveredParse {
   value: unknown | null;
   recovery: StructuralRecovery | null;
+  /**
+   * True when the document was read from inside a markdown code fence that wrapped the whole
+   * response. Recorded on the record, like `recovery`, so the unwrap is never silent.
+   */
+  fenceUnwrapped: boolean;
 }
 
 /**
- * Parses a response that is strict JSON, or that is strict JSON with its closing brackets
- * missing — and nothing else.
+ * The text inside a markdown code fence, when the fence wraps the WHOLE response — otherwise
+ * null.
+ *
+ * A Workers AI model returned a production article as one complete, schema-shaped JSON document
+ * between a ```` ```json ```` line and a closing ```` ``` ````, although the system prompt forbids
+ * exactly that. Under a plain parse the article was excluded as unparseable, on a green run, and
+ * it would have been again every day: the fence is a habit of the model, not an accident.
+ *
+ * What makes removing it safe is how little it is allowed to remove. The response must begin
+ * with the opening fence and end with the closing one, so the only characters ever dropped are
+ * the fence markers, an optional `json` tag and the whitespace around them — markup, and never
+ * a word the model wrote. A fence with prose before or after it is NOT unwrapped: taking the
+ * document out of that response would mean discarding model-authored text, and choosing which
+ * part of an answer counts is not this layer's decision. That case stays unparsed and visible.
+ *
+ * `rawResponse` is left untouched, so the unwrap is re-derivable from the stored record.
+ */
+export function unwrapWholeResponseFence(rawResponse: string): string | null {
+  const text = rawResponse.trim();
+  if (!text.startsWith('```') || !text.endsWith('```')) return null;
+
+  const openerEnd = text.indexOf('\n');
+  if (openerEnd < 0) return null;
+  // The rest of the opening line is the fence's info string. Only the two spellings that say
+  // "this is the JSON document" are accepted; anything else is a response this does not claim
+  // to understand.
+  const infoString = text.slice(3, openerEnd).trim().toLowerCase();
+  if (infoString !== '' && infoString !== 'json') return null;
+
+  // Empty when the two fences are the same three characters or directly adjacent.
+  return text.slice(openerEnd + 1, Math.max(openerEnd + 1, text.length - 3));
+}
+
+/**
+ * Parses a response that is strict JSON, or strict JSON inside a markdown fence that wraps the
+ * whole response, or strict JSON with its closing brackets missing — and nothing else.
+ *
+ * The fence case is described on `unwrapWholeResponseFence`. What is inside the fence gets the
+ * same strict parse as an unfenced response and no further help: the two recoveries are not
+ * combined, because each was added for a failure that actually happened and their combination
+ * has not.
  *
  * Claude Opus ended a production generation one `}` short of a complete document: 40,559
  * characters carrying every field the schema asks for, `stop_reason: end_turn`, no code fence,
@@ -364,14 +407,21 @@ export interface RecoveredParse {
  */
 export function parseWithStructuralRecovery(rawResponse: string): RecoveredParse {
   const direct = strictParse(rawResponse);
-  if (direct !== null) return { value: direct, recovery: null };
+  if (direct !== null) return { value: direct, recovery: null, fenceUnwrapped: false };
 
+  const fenced = unwrapWholeResponseFence(rawResponse);
+  if (fenced !== null) {
+    const unwrapped = strictParse(fenced);
+    if (unwrapped !== null) return { value: unwrapped, recovery: null, fenceUnwrapped: true };
+  }
+
+  const unparsed: RecoveredParse = { value: null, recovery: null, fenceUnwrapped: false };
   const closers = missingClosers(rawResponse);
-  if (closers === null || closers === '') return { value: null, recovery: null };
+  if (closers === null || closers === '') return unparsed;
 
   const value = strictParse(rawResponse + closers);
-  if (value === null) return { value: null, recovery: null };
-  return { value, recovery: { appended: closers } };
+  if (value === null) return unparsed;
+  return { value, recovery: { appended: closers }, fenceUnwrapped: false };
 }
 
 /**

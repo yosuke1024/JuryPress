@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { parseWithStructuralRecovery, strictParse } from '../../src/lib/evaluation/llm-transport';
+import {
+  parseWithStructuralRecovery,
+  strictParse,
+  unwrapWholeResponseFence
+} from '../../src/lib/evaluation/llm-transport';
 
 /**
  * Recovery from a response that is complete except for its closing brackets.
@@ -11,15 +15,17 @@ import { parseWithStructuralRecovery, strictParse } from '../../src/lib/evaluati
  */
 describe('structural JSON recovery', () => {
   it('leaves a valid document alone and reports no repair', () => {
-    const { value, recovery } = parseWithStructuralRecovery('{"a":[1,2],"b":"x"}');
+    const { value, recovery, fenceUnwrapped } = parseWithStructuralRecovery('{"a":[1,2],"b":"x"}');
     expect(value).toEqual({ a: [1, 2], b: 'x' });
     expect(recovery).toBeNull();
+    expect(fenceUnwrapped).toBe(false);
   });
 
   it('closes a document that ends one bracket short', () => {
-    const { value, recovery } = parseWithStructuralRecovery('{"judges":[{"id":"alex"}]');
+    const { value, recovery, fenceUnwrapped } = parseWithStructuralRecovery('{"judges":[{"id":"alex"}]');
     expect(value).toEqual({ judges: [{ id: 'alex' }] });
     expect(recovery).toEqual({ appended: '}' });
+    expect(fenceUnwrapped).toBe(false);
   });
 
   it('closes several levels in the order the open containers demand', () => {
@@ -90,5 +96,132 @@ describe('structural JSON recovery', () => {
     const { value, recovery } = parseWithStructuralRecovery(partial);
     expect(recovery).toEqual({ appended: '}' });
     expect((value as any).judges).toHaveLength(2);
+  });
+});
+
+/**
+ * Reading a document out of a markdown fence that wraps the whole response.
+ *
+ * The rule is as narrow as the one above: remove markup, never discard anything the model wrote.
+ * A fence is markup only when it is the first and the last thing in the response. The moment
+ * there is prose outside it, taking the document out means choosing which part of the answer
+ * counts — and that response has to stay unparsed, where a human will see it.
+ */
+describe('whole-response fence unwrap', () => {
+  const FENCE = '```';
+  const fencedArticle = () => {
+    const article = {
+      schema_version: '3.0.0',
+      product: { name: 'harness-leaderboard' },
+      article: { headline: 'A leaderboard that shows its work' },
+      judges: ['alex', 'david', 'lisa', 'sarah', 'marcus'].map(id => ({
+        judge_id: id,
+        criteria: Array.from({ length: 6 }, (_, i) => ({ criterion_id: `c${i}`, score: 3 }))
+      }))
+    };
+    return { article, raw: `${FENCE}json\n${JSON.stringify(article, null, 2)}\n${FENCE}` };
+  };
+
+  it('recovers the production response that was excluded on 2026-12-03', () => {
+    // The shape that failed: a pretty-printed, complete document between a ```json line and a
+    // closing fence, with nothing before or after — from a model told not to fence.
+    const { article, raw } = fencedArticle();
+    expect(strictParse(raw)).toBeNull();
+
+    const { value, recovery, fenceUnwrapped } = parseWithStructuralRecovery(raw);
+    expect(value).toEqual(article);
+    expect(fenceUnwrapped).toBe(true);
+    expect(recovery).toBeNull();
+  });
+
+  it('accepts the fence with or without a json tag, in any letter case, and with stray whitespace', () => {
+    for (const raw of [
+      `${FENCE}json\n{"a":1}\n${FENCE}`,
+      `${FENCE}\n{"a":1}\n${FENCE}`,
+      `${FENCE}JSON\n{"a":1}\n${FENCE}`,
+      `${FENCE}json  \r\n{"a":1}\r\n${FENCE}`,
+      `\n\n  ${FENCE}json\n{"a":1}\n${FENCE}\n\n`,
+      `${FENCE}json\n{"a":1}${FENCE}`
+    ]) {
+      expect(parseWithStructuralRecovery(raw), raw).toEqual({
+        value: { a: 1 }, recovery: null, fenceUnwrapped: true
+      });
+    }
+  });
+
+  it('does not unwrap a fence that has prose before it', () => {
+    const raw = `Here is the review:\n${FENCE}json\n{"a":1}\n${FENCE}`;
+    expect(unwrapWholeResponseFence(raw)).toBeNull();
+    expect(parseWithStructuralRecovery(raw)).toEqual({ value: null, recovery: null, fenceUnwrapped: false });
+  });
+
+  it('does not unwrap a fence that has prose after it', () => {
+    const raw = `${FENCE}json\n{"a":1}\n${FENCE}\nHope this helps!`;
+    expect(unwrapWholeResponseFence(raw)).toBeNull();
+    expect(parseWithStructuralRecovery(raw)).toEqual({ value: null, recovery: null, fenceUnwrapped: false });
+  });
+
+  it('does not pick one document out of two fenced blocks', () => {
+    // It begins and ends with a fence, so the wrapper comes off — and what is left is not one
+    // JSON document, so nothing is parsed. Neither block is preferred over the other.
+    const raw = `${FENCE}json\n{"a":1}\n${FENCE}\n${FENCE}json\n{"b":2}\n${FENCE}`;
+    expect(parseWithStructuralRecovery(raw)).toEqual({ value: null, recovery: null, fenceUnwrapped: false });
+  });
+
+  it('does not unwrap a fence tagged as anything other than json', () => {
+    for (const tag of ['javascript', 'json5', 'text', 'python', '`json']) {
+      const raw = `${FENCE}${tag}\n{"a":1}\n${FENCE}`;
+      expect(unwrapWholeResponseFence(raw), tag).toBeNull();
+      expect(parseWithStructuralRecovery(raw).value, tag).toBeNull();
+    }
+  });
+
+  it('does not unwrap an opening fence that was never closed', () => {
+    // A response cut off inside the fence. There is no closing marker to remove, so this is a
+    // truncated answer rather than a wrapped one, and it is not this rule's to rescue.
+    const raw = `${FENCE}json\n{"a":1}`;
+    expect(unwrapWholeResponseFence(raw)).toBeNull();
+    expect(parseWithStructuralRecovery(raw).value).toBeNull();
+  });
+
+  it('gives what is inside the fence a strict parse and no further help', () => {
+    // The two recoveries are not combined: a fenced document one bracket short stays unparsed.
+    expect(parseWithStructuralRecovery(`${FENCE}json\n{"a":[1,2]\n${FENCE}`))
+      .toEqual({ value: null, recovery: null, fenceUnwrapped: false });
+    expect(parseWithStructuralRecovery(`${FENCE}json\nnot json at all\n${FENCE}`).value).toBeNull();
+    expect(parseWithStructuralRecovery(`${FENCE}json\n{"a":1} trailing\n${FENCE}`).value).toBeNull();
+  });
+
+  it('treats a fence with nothing in it as no document', () => {
+    for (const raw of [`${FENCE}json\n${FENCE}`, `${FENCE}\n${FENCE}`, FENCE, `${FENCE}${FENCE}`, `${FENCE}json`]) {
+      expect(parseWithStructuralRecovery(raw), raw).toEqual({ value: null, recovery: null, fenceUnwrapped: false });
+    }
+  });
+
+  it('is not confused by fence markers inside the document', () => {
+    // A review can quote a code sample. Backticks inside a JSON string are content, and only
+    // the outermost pair of fences is the wrapper.
+    const article = { usage: `Run it with ${FENCE}bash\nnpx tool\n${FENCE} and read the output.`, tail: FENCE };
+    const raw = `${FENCE}json\n${JSON.stringify(article, null, 2)}\n${FENCE}`;
+    const { value, fenceUnwrapped } = parseWithStructuralRecovery(raw);
+    expect(value).toEqual(article);
+    expect(fenceUnwrapped).toBe(true);
+  });
+
+  it('leaves an unfenced document whose text merely starts or ends with backticks alone', () => {
+    // Valid JSON never reaches the unwrap at all: the strict parse wins first.
+    const raw = JSON.stringify(`${FENCE}json\n{"a":1}\n${FENCE}`);
+    expect(parseWithStructuralRecovery(raw)).toEqual({
+      value: `${FENCE}json\n{"a":1}\n${FENCE}`, recovery: null, fenceUnwrapped: false
+    });
+  });
+
+  it('removes nothing but the fence markers, the tag and the whitespace around them', () => {
+    // The property that makes the unwrap safe, stated directly: put the wrapper back around
+    // what was returned and the response is the same, give or take whitespace.
+    const { raw } = fencedArticle();
+    const inner = unwrapWholeResponseFence(raw)!;
+    expect(raw).toBe(`${FENCE}json\n${inner}${FENCE}`);
+    expect(raw.includes(inner)).toBe(true);
   });
 });

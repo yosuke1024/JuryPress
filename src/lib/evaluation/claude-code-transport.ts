@@ -446,10 +446,11 @@ export class ClaudeCodeTransport implements LlmTransport {
         // A response body is in hand. This call is DONE — whatever the content turns out to be,
         // it is now a result for the validator to judge, never a reason to call Claude again.
         //
-        // Recovery appends closing brackets to a response that is otherwise strict JSON, and
-        // records that it did. It cannot alter, add or reorder content, and `rawResponse` above
-        // is the untouched original — so the repair stays checkable against what arrived.
-        const { value: parsed, recovery } = parseWithStructuralRecovery(rawResponse);
+        // The parse forgives two things and records both: a markdown fence that wraps the whole
+        // response is removed, and closing brackets are appended to a response that is
+        // otherwise strict JSON. Neither can alter, add or reorder content, and `rawResponse`
+        // above is the untouched original — so either stays checkable against what arrived.
+        const { value: parsed, recovery, fenceUnwrapped } = parseWithStructuralRecovery(rawResponse);
         return {
           rawResponse,
           parsed,
@@ -476,9 +477,12 @@ export class ClaudeCodeTransport implements LlmTransport {
             permissionDenialCount: Array.isArray(envelope.permission_denials)
               ? envelope.permission_denials.length
               : null,
-            // Observational only, for the provider comparison: it records that the model fenced
-            // its JSON, and changes nothing about how the response is parsed or judged.
+            // Observational, for the provider comparison: the response was not strict JSON, but
+            // a fenced block somewhere in it is. That is true of a fence amid prose too, which
+            // is NOT unwrapped — so this flag alone does not say the response was parsed.
             fencedJsonDetected: fencedJsonDetected(rawResponse),
+            // True when `parsed` was read from inside a fence that wrapped the whole response.
+            fenceUnwrapped,
             // What the structural recovery appended, or null when the response needed none.
             // Recorded rather than inferred, so an article that only exists because brackets
             // were closed says so on its own record.

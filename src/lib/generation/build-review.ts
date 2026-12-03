@@ -9,6 +9,43 @@ import { contentHash } from './record-store';
 import { EVIDENCE_MODEL_INPUT_BUDGET } from '../evidence/collector';
 
 /**
+ * How the generation call is described in a published review.
+ *
+ * The review schema was written when Gemini was the only provider, and it states two things in
+ * Gemini's terms: which of its two credential routes answered (`primary` or `fallback`), and
+ * that thinking was pinned `HIGH`. Both are gates as well as provenance — a review generated on
+ * no route, or below the pinned level, must not build.
+ *
+ * A provider with one credential has no routes to choose between. Its record deliberately keeps
+ * the provider-neutral truth: `successfulRoute: null`, every attempt counted as a primary
+ * attempt, thinking named `high`. Passed through unchanged, those two values made every such
+ * article unbuildable — the first Workers AI article that parsed was excluded as
+ * PUBLISHED_CONTENT_NOT_BUILDABLE, and no Claude article could ever have been published.
+ *
+ * So the single route is published as what its attempts are already counted as, `primary`, and
+ * the neutral `high` as the schema's `HIGH`. Nothing else is translated, and nothing is
+ * translated for Gemini: a Gemini record with no successful route still fails the schema, and a
+ * level other than `high` is passed through for every provider, so "pinned HIGH" stays a gate.
+ * The record itself is not touched, and it remains the place that says which provider answered.
+ */
+function publishedCallProvenance(record: GenerationRecord): {
+  successfulRoute: 'primary' | 'fallback' | null | undefined;
+  thinkingLevel: string | null | undefined;
+} {
+  const route = record.generation.route;
+  // A record with no provider block predates provider selection, and every such record is
+  // Gemini's.
+  const provider = record.generation.provider?.name ?? 'gemini';
+  if (!route || provider === 'gemini') {
+    return { successfulRoute: route?.successfulRoute, thinkingLevel: route?.thinkingLevel };
+  }
+  return {
+    successfulRoute: route.successfulRoute ?? 'primary',
+    thinkingLevel: route.thinkingLevel === 'high' ? 'HIGH' : route.thinkingLevel
+  };
+}
+
+/**
  * Builds the published review from a validated generation record.
  *
  * The record — not a live evaluator result — is the source of truth. That is what makes the
@@ -69,6 +106,7 @@ export function buildReviewFromRecord(input: {
   const ratio = rawCount > 0 ? (1 - sentCount / rawCount) : null;
 
   const route = record.generation.route;
+  const callProvenance = publishedCallProvenance(record);
   const evidences = collectionResult.evidences || [];
 
   const editorial = isEditorialPromptVersion(promptVersion);
@@ -91,7 +129,7 @@ export function buildReviewFromRecord(input: {
     model: record.generation.modelVersion,
     attempt_count: route?.totalAttempts || 1,
     generation_route: {
-      successful_route: route?.successfulRoute,
+      successful_route: callProvenance.successfulRoute,
       failover_used: route?.failoverUsed ?? false,
       primary_attempts: route?.primaryAttempts ?? 0,
       fallback_attempts: route?.fallbackAttempts ?? 0,
@@ -100,8 +138,8 @@ export function buildReviewFromRecord(input: {
     generation_metadata: {
       requested_model: route?.requestedModel,
       used_model: record.generation.modelVersion,
-      thinking_level: route?.thinkingLevel,
-      successful_route: route?.successfulRoute,
+      thinking_level: callProvenance.thinkingLevel,
+      successful_route: callProvenance.successfulRoute,
       failover_used: route?.failoverUsed ?? false,
       primary_attempts: route?.primaryAttempts ?? 0,
       fallback_attempts: route?.fallbackAttempts ?? 0,

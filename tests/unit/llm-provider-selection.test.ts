@@ -265,8 +265,8 @@ describe('provenance helpers', () => {
   });
 
   it('parses strictly and identically for every provider', () => {
-    // Deliberately unforgiving: a transport that quietly unwrapped a code fence would hide the
-    // exact output-discipline difference this migration exists to measure.
+    // strictParse itself forgives nothing. The fence unwrap and the bracket recovery live one
+    // level up, in parseWithStructuralRecovery, where every use is recorded on the record.
     expect(strictParse('{"a":1}')).toEqual({ a: 1 });
     expect(strictParse('```json\n{"a":1}\n```')).toBeNull();
     expect(strictParse('Here is the JSON: {"a":1}')).toBeNull();

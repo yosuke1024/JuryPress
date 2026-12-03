@@ -352,26 +352,56 @@ export function classifyWorkersAiFailure(input: {
   return { category: 'UNKNOWN_TRANSPORT_ERROR', retryable: true };
 }
 
-/** Reads token counts from a chat-completion `usage` object without ever inventing one. */
+/** A finite number at `key`, or null. Never a default: an unreported count stays unreported. */
+function reportedCount(source: unknown, key: string): number | null {
+  if (!source || typeof source !== 'object') return null;
+  const value = (source as Record<string, unknown>)[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** `usage.completion_tokens` exactly as the API reported it, before any re-expression. */
+export function readReportedCompletionTokens(usage: unknown): number | null {
+  return reportedCount(usage, 'completion_tokens');
+}
+
+/**
+ * Reads token counts from a chat-completion `usage` object without ever inventing one.
+ *
+ * One count is re-expressed, and only when the response itself proves how to read it. Under the
+ * chat-completion convention `completion_tokens` INCLUDES the reasoning tokens that
+ * `completion_tokens_details.reasoning_tokens` breaks out. Every other provider's counts — and
+ * the published review's own total check — treat answer tokens and thinking tokens as separate
+ * parts of the total. Stored as reported, the two overlap: input + output + thinking exceeds the
+ * total, a review whose token counts do not reconcile does not build, and an article is
+ * excluded for the way its provider does bookkeeping.
+ *
+ * The overlap is not assumed from the convention; it is read off the numbers. When the parts add
+ * up to more than the reported total, the reasoning count cannot be additional to the completion
+ * count, so the answer tokens are completion − reasoning. When the parts do add up (a model that
+ * reports the two separately), or a count needed to tell is missing, nothing is adjusted. The
+ * completion count as reported is kept in the transport metadata either way, so the record never
+ * holds less than the API said.
+ */
 export function readWorkersAiTokenUsage(usage: unknown): LlmTokenUsage {
   if (!usage || typeof usage !== 'object') return { ...EMPTY_TOKEN_USAGE };
-
-  const num = (source: unknown, key: string): number | null => {
-    if (!source || typeof source !== 'object') return null;
-    const value = (source as Record<string, unknown>)[key];
-    return typeof value === 'number' && Number.isFinite(value) ? value : null;
-  };
   const record = usage as Record<string, unknown>;
 
+  const prompt = reportedCount(record, 'prompt_tokens');
+  const completion = reportedCount(record, 'completion_tokens');
+  const reasoning = reportedCount(record.completion_tokens_details, 'reasoning_tokens');
+  const total = reportedCount(record, 'total_tokens');
+
+  const reasoningCountedInsideCompletion = prompt !== null && completion !== null
+    && reasoning !== null && total !== null
+    && reasoning <= completion
+    && prompt + completion + reasoning > total;
+
   return {
-    inputTokens: num(record, 'prompt_tokens'),
-    // Recorded as reported. Under the chat-completion convention this count includes the
-    // reasoning tokens broken out below; it is not adjusted, because subtracting would turn a
-    // measurement into an inference.
-    outputTokens: num(record, 'completion_tokens'),
-    thinkingTokens: num(record.completion_tokens_details, 'reasoning_tokens'),
-    totalTokens: num(record, 'total_tokens'),
-    cachedInputTokens: num(record.prompt_tokens_details, 'cached_tokens')
+    inputTokens: prompt,
+    outputTokens: reasoningCountedInsideCompletion ? completion - reasoning : completion,
+    thinkingTokens: reasoning,
+    totalTokens: total,
+    cachedInputTokens: reportedCount(record.prompt_tokens_details, 'cached_tokens')
   };
 }
 
@@ -731,10 +761,11 @@ export class WorkersAiTransport implements LlmTransport {
         // A response body is in hand. This call is DONE — whatever the content turns out to be,
         // it is now a result for the validator to judge, never a reason to call the model again.
         //
-        // Recovery appends closing brackets to a response that is otherwise strict JSON, and
-        // records that it did. It cannot alter, add or reorder content, and `rawResponse` is
-        // the untouched original — so the repair stays checkable against what arrived.
-        const { value: parsed, recovery } = parseWithStructuralRecovery(rawResponse);
+        // The parse forgives two things and records both: a markdown fence that wraps the whole
+        // response is removed, and closing brackets are appended to a response that is
+        // otherwise strict JSON. Neither can alter, add or reorder content, and `rawResponse`
+        // is the untouched original — so either stays checkable against what arrived.
+        const { value: parsed, recovery, fenceUnwrapped } = parseWithStructuralRecovery(rawResponse);
         return {
           rawResponse,
           parsed,
@@ -760,10 +791,18 @@ export class WorkersAiTransport implements LlmTransport {
             finishReason: completion.finishReason,
             reasoningEffort: workersAiReasoningEffortFor(request.thinkingBudget),
             maxCompletionTokens,
+            // What the API called `completion_tokens`, untouched. The record's output count
+            // may be this minus the reasoning tokens; see readWorkersAiTokenUsage.
+            completionTokensReported: readReportedCompletionTokens(completion.usage),
             durationMs: outcome.durationMs,
-            // Observational only: it records that the model fenced its JSON, and changes
-            // nothing about how the response is parsed or judged.
+            // Observational: the response was not strict JSON, but a fenced block somewhere in
+            // it is. That is true of a fence amid prose too, which is NOT unwrapped — so this
+            // flag alone does not say the response was parsed.
             fencedJsonDetected: fencedJsonDetected(rawResponse),
+            // True when `parsed` was read from inside a fence that wrapped the whole response.
+            // Recorded so an article that exists only because a fence was removed says so on
+            // its own record.
+            fenceUnwrapped,
             // What the structural recovery appended, or null when the response needed none.
             structuralRecovery: recovery ? recovery.appended : null
           }
