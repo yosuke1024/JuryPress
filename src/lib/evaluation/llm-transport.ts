@@ -20,7 +20,7 @@
  * Providers the pipeline knows how to route to. Anything outside this set is a configuration
  * error, never a reason to quietly pick a default — see resolveProvider().
  */
-export const LLM_PROVIDERS = ['gemini', 'anthropic-claude-code'] as const;
+export const LLM_PROVIDERS = ['gemini', 'anthropic-claude-code', 'cloudflare-workers-ai'] as const;
 
 export type LlmProvider = (typeof LLM_PROVIDERS)[number];
 
@@ -33,8 +33,8 @@ export const DEFAULT_LLM_PROVIDER: LlmProvider = 'gemini';
 
 /**
  * Provider-neutral thinking budget. Each transport maps this onto its own vocabulary
- * (Gemini's ThinkingLevel enum, Claude Code's effort levels); callers never name a
- * provider-specific value.
+ * (Gemini's ThinkingLevel enum, Claude Code's effort levels, Workers AI's `reasoning_effort`);
+ * callers never name a provider-specific value.
  */
 export type ThinkingBudget = 'low' | 'high';
 
@@ -80,9 +80,13 @@ export const EMPTY_TOKEN_USAGE: LlmTokenUsage = Object.freeze({
  *   `api_response_text`        — the provider API's response body, verbatim (Gemini).
  *   `cli_final_result_text`    — the final assistant text from a CLI envelope, verbatim; the
  *                                surrounding execution log is NOT stored (Claude Code).
+ *   `api_message_content_text` — the assistant message content of a chat-completion response,
+ *                                verbatim — reassembled in arrival order when the response was
+ *                                streamed; the model's reasoning output and the response
+ *                                envelope are NOT stored (Workers AI).
  */
 export interface ResponseCapture {
-  type: 'api_response_text' | 'cli_final_result_text';
+  type: 'api_response_text' | 'cli_final_result_text' | 'api_message_content_text';
   /** True when the stored text is byte-identical to what the provider returned. */
   verbatim: boolean;
   /** True when the provider's own execution log is also persisted. */
@@ -105,7 +109,8 @@ export interface RawTransportResult {
   responseCapture: ResponseCapture;
   /**
    * Provider-specific provenance that has no cross-provider meaning (Gemini's credential
-   * route and failover reason, Claude Code's session id and turn count). Deliberately opaque:
+   * route and failover reason, Claude Code's session id and turn count, Workers AI's finish
+   * reason and whether the response was streamed). Deliberately opaque:
    * forcing these into shared fields would invent equivalences that do not exist.
    */
   transportMetadata: Record<string, unknown>;
@@ -145,11 +150,15 @@ export function resolveProvider(env: NodeJS.ProcessEnv = process.env): LlmProvid
   return configured;
 }
 
+/** The shape of a Cloudflare account identifier. */
+export const CLOUDFLARE_ACCOUNT_ID_PATTERN = /^[0-9a-f]{32}$/i;
+
 /**
  * Verifies the selected provider's credentials BEFORE any candidate is reserved or any prompt
  * is built, so a misconfigured run fails on a preflight instead of after spending selection and
  * evidence collection. Only the selected provider's credentials are required: a Gemini run must
- * keep working with no Claude secret present, and vice versa.
+ * keep working with no Claude or Cloudflare secret present, and the same holds in every other
+ * direction.
  *
  * Values are never read into the message — only their presence is reported.
  */
@@ -161,6 +170,29 @@ export function assertProviderCredentials(
     if (!env.GEMINI_API_KEY?.trim()) {
       throw new LlmProviderConfigurationError(
         'Provider "gemini" requires GEMINI_API_KEY, which is not set.'
+      );
+    }
+    return;
+  }
+  if (provider === 'cloudflare-workers-ai') {
+    // A token of its own, never the deploy token: CLOUDFLARE_API_TOKEN can rewrite the Worker
+    // and its routes, and the step that reads untrusted evidence has no business holding it.
+    if (!env.CLOUDFLARE_WORKERS_AI_API_TOKEN?.trim()) {
+      throw new LlmProviderConfigurationError(
+        'Provider "cloudflare-workers-ai" requires CLOUDFLARE_WORKERS_AI_API_TOKEN, which is not set.'
+      );
+    }
+    const accountId = env.CLOUDFLARE_ACCOUNT_ID?.trim();
+    if (!accountId) {
+      throw new LlmProviderConfigurationError(
+        'Provider "cloudflare-workers-ai" requires CLOUDFLARE_ACCOUNT_ID, which is not set.'
+      );
+    }
+    // The account identifier becomes a URL path segment. Anything that is not one is refused
+    // here rather than interpolated — and reported by shape only, never by value.
+    if (!CLOUDFLARE_ACCOUNT_ID_PATTERN.test(accountId)) {
+      throw new LlmProviderConfigurationError(
+        'CLOUDFLARE_ACCOUNT_ID is not a Cloudflare account identifier (32 hexadecimal characters).'
       );
     }
     return;
@@ -186,19 +218,59 @@ export function assertProviderCredentials(
  * derived from the credential's value.
  */
 export function authenticationModeFor(provider: LlmProvider): string {
-  return provider === 'gemini' ? 'api_key' : 'subscription_oauth';
+  switch (provider) {
+    case 'gemini':
+      return 'api_key';
+    case 'anthropic-claude-code':
+      return 'subscription_oauth';
+    case 'cloudflare-workers-ai':
+      return 'api_token';
+  }
 }
 
 /** The Gemini editorial model the pipeline has always used when GEMINI_MODEL is unset. */
 export const GEMINI_DEFAULT_MODEL = 'gemini-3.5-flash';
 
+/** Workers AI names every model it hosts `@cf/<author>/<model>` or `@hf/<author>/<model>`. */
+const WORKERS_AI_MODEL_ID_PATTERN = /^@(?:cf|hf)\/[^\s/]+\/\S+$/;
+
+/**
+ * Refuses a model identifier that cannot belong to the selected provider.
+ *
+ * Claude and Workers AI read the same two variables, so switching `JURYPRESS_LLM_PROVIDER` and
+ * forgetting the model leaves the other provider's identifier in place. Sent as-is that is a
+ * guaranteed "no such model" — discovered after a candidate has been reserved and its evidence
+ * collected. The two namespaces cannot overlap (no Claude identifier starts with `@`, every
+ * Workers AI one does), so the mismatch is decidable here, on the preflight, for free.
+ *
+ * For Workers AI the check also keeps the run on models Workers AI hosts: the same endpoint can
+ * route to third-party providers under a different billing arrangement, and reaching one of
+ * those through a provider named `cloudflare-workers-ai` would be a silent change of provider.
+ */
+function assertModelBelongsToProvider(provider: LlmProvider, model: string, variable: string): void {
+  if (provider === 'cloudflare-workers-ai' && !WORKERS_AI_MODEL_ID_PATTERN.test(model)) {
+    throw new LlmProviderConfigurationError(
+      `${variable} is "${model}", which is not a Workers AI model identifier. ` +
+      'Provider "cloudflare-workers-ai" requires one of the form @cf/<author>/<model>.'
+    );
+  }
+  if (provider === 'anthropic-claude-code' && model.startsWith('@')) {
+    throw new LlmProviderConfigurationError(
+      `${variable} is "${model}", which is a Workers AI model identifier. ` +
+      'Provider "anthropic-claude-code" requires a Claude model identifier.'
+    );
+  }
+}
+
 /**
  * The editorial (Request 1) model for the selected provider.
  *
  * Gemini keeps its historical resolution exactly — `GEMINI_MODEL` with the same default — so a
- * Gemini run is byte-identical to one made before this function existed. Claude has no default:
- * a pinned model identifier is the whole point of the comparison, and silently substituting one
- * would make two runs incomparable without saying so.
+ * Gemini run is byte-identical to one made before this function existed. No other provider has
+ * a default: a pinned model identifier is the whole point of a provider comparison, and silently
+ * substituting one would make two runs incomparable without saying so. For Workers AI it is also
+ * a practical necessity — its catalogue retires models in batches, so any default written here
+ * would be a time bomb rather than a convenience.
  */
 export function resolveGenerationModel(
   provider: LlmProvider,
@@ -210,17 +282,18 @@ export function resolveGenerationModel(
   const configured = env.JURYPRESS_GENERATION_MODEL?.trim();
   if (!configured) {
     throw new LlmProviderConfigurationError(
-      'Provider "anthropic-claude-code" requires JURYPRESS_GENERATION_MODEL to name a model identifier.'
+      `Provider "${provider}" requires JURYPRESS_GENERATION_MODEL to name a model identifier.`
     );
   }
+  assertModelBelongsToProvider(provider, configured, 'JURYPRESS_GENERATION_MODEL');
   return configured;
 }
 
 /**
  * The evidence-mapping (Request 2) model. Gemini's historical resolution is preserved verbatim.
- * Claude falls back to the generation model on purpose: the initial migration deliberately does
- * not introduce a second model difference, so mapping runs on the same model until the move is
- * stable (brief §10.2).
+ * Every other provider falls back to the generation model on purpose: a migration deliberately
+ * does not introduce a second model difference, so mapping runs on the same model until the
+ * move is stable (brief §10.2).
  */
 export function resolveMappingModel(
   provider: LlmProvider,
@@ -230,7 +303,10 @@ export function resolveMappingModel(
     return env.GEMINI_MAPPING_MODEL || env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL;
   }
   const configured = env.JURYPRESS_MAPPING_MODEL?.trim();
-  if (configured) return configured;
+  if (configured) {
+    assertModelBelongsToProvider(provider, configured, 'JURYPRESS_MAPPING_MODEL');
+    return configured;
+  }
   return resolveGenerationModel(provider, env);
 }
 

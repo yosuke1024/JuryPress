@@ -278,11 +278,9 @@ export async function mapEvidenceAndPersist(input: {
     // `generation.provider` with nothing to say which was intended.
     //
     // Legacy records carry no provider block, so they fall through to environment resolution —
-    // which is exactly what they did before this field existed.
-    provider: stored.generation.provider?.name === 'gemini'
-      || stored.generation.provider?.name === 'anthropic-claude-code'
-      ? stored.generation.provider.name
-      : undefined
+    // which is exactly what they did before this field existed. The record schema constrains
+    // the name to the providers the code can route to, so it is passed through as stored.
+    provider: stored.generation.provider?.name
   });
 
   // A failed attempt must not destroy a good map. When the record already holds a successful
