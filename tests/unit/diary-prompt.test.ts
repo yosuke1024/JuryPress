@@ -400,6 +400,56 @@ describe('diary prompt — narrative shape (issue #105)', () => {
     expect(prompt).toMatch(/consequences have not landed/);
   });
 
+  it('does not make the peer-corrects-draft beat the default work-day arc', () => {
+    const recentCycle: DiarySceneGlance[] = [{
+      jurorId: 'david',
+      date: '2026-12-05',
+      title: 'The Local Scope',
+      theme: 'work',
+      anchorObject: 'printed verdict sheet',
+      centralTension: 'enterprise complexity imposed on a local tool',
+      sceneEvent: 'Sarah challenges David\'s review and he rewrites his private daemon',
+      interactionLevel: 'direct',
+      abstractionLevel: 'mixed',
+      endingState: 'chastened after accepting the correction',
+      endingDirection: 'change'
+    }];
+    const prompt = buildDiaryPrompt(context({ theme: 'work', recentCycle }));
+
+    expect(prompt).toMatch(/do not default to a peer pointing at your review draft/i);
+    expect(prompt).toMatch(/editing the\s+draft or some private code/);
+    expect(prompt).toContain('Compare the social choreography too');
+    expect(prompt).toMatch(/who challenges whom/);
+    expect(prompt).toMatch(/concedes, refuses or misreads/);
+    expect(prompt).toMatch(/draft-versus-code does not make a new arc/);
+    expect(prompt).toMatch(/do not make every juror demonstrate maturity on cue/);
+  });
+
+  it('keeps callbacks and disagreement available while varying the response', () => {
+    const prompt = buildDiaryPrompt(context({
+      theme: 'work',
+      recentCycle: [{
+        jurorId: 'lisa',
+        date: '2026-12-01',
+        title: 'The Alias Bypass',
+        theme: 'work',
+        anchorObject: 'terminal screen',
+        centralTension: 'guardrails versus developer autonomy',
+        sceneEvent: 'Alex challenges Lisa\'s safety prompt and she leaves the draft unfinished',
+        interactionLevel: 'direct',
+        abstractionLevel: 'scene',
+        endingState: 'conflicted and unresolved',
+        endingDirection: 'unresolved'
+      }]
+    }));
+
+    expect(prompt).toMatch(/A callback is welcome/);
+    expect(prompt).toMatch(/keep the disagreement alive/);
+    expect(prompt).toMatch(/Vary the response or\s+consequence/);
+    const shapeSection = prompt.split('[THE SHAPE OF THE ENTRY')[1]?.split('\n\n[')[0] ?? '';
+    expect(shapeSection).not.toMatch(/discard|reject|regenerate|validation failure|hard limit/i);
+  });
+
   it('bans no single technique — reflection and domestic detail stay legal', () => {
     const prompt = buildDiaryPrompt(context());
 

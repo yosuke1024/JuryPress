@@ -1,5 +1,18 @@
 # Editorial QA fixes — September 2026
 
+## Diary work-day social choreography (#105 recurrence)
+
+`diary-v18` addresses a recurrence seen in three `diary-v17` work-day entries: a peer points
+at the diarist's review draft, the diarist concedes, edits the draft or private code, and closes
+on a polished principle. Existing recent-cycle context compared objects, tensions, events and
+ending directions, but different projects and pressured values allowed the same interaction beat
+to look distinct. The work-day brief no longer offers that beat as the default, and the cycle
+comparison now asks the writer to compare challenger, response, artifact change and ending shape.
+Callbacks and professional disagreements remain valid; the response may refuse, misread, defer or
+leave a consequence open. This is prompt-only guidance in the existing single call. It adds no
+validator, retry, subjective quality gate or rewrite of published entries. Its effect must be
+checked on new `diary-v18` publications.
+
 ## Diary body separators (#140)
 
 `diary-validator-1.7.0` normalizes double-escaped LF/CRLF/CR separators in both
