@@ -73,6 +73,14 @@ import { JUDGE_SLUGS } from '../../schemas/jury';
  * what the rest of the rotation put under pressure and which way each one gave, and asks that
  * today not be the fourth entry to press the same value and give the same way. The value may
  * recur; the pair may not. A theme is not a moral until every juror draws it.
+ *
+ * A seventh failure appeared after those summaries existed. Three work-day entries could use
+ * different projects, values and artifacts while repeating the same social choreography: a peer
+ * points at the writer's review draft, the writer concedes, edits the draft or some private code,
+ * and closes on a polished principle. The scene-component comparison sees different nouns and the
+ * tension comparison sees different values, but a reader still sees one narrator performing the
+ * same correction. Work-day material therefore names that shortcut directly, and the cycle
+ * comparison now asks about challenge, response, artifact change and ending — never as a gate.
  */
 
 const THEME_BRIEFS: Record<string, string> = {
@@ -81,7 +89,11 @@ const THEME_BRIEFS: Record<string, string> = {
     'Do not summarize the review. Write what this juror kept thinking about after the judging was over.',
     'Good material: what you did not say out loud; where another juror was more right than you admitted;',
     'a doubt about your own judgement; a contradiction with something you argued before; what refused to',
-    'leave your head on the way home. The project is the occasion for the entry, not its subject.'
+    'leave your head on the way home. The project is the occasion for the entry, not its subject.',
+    'But do not default to a peer pointing at your review draft, you immediately conceding, editing the',
+    'draft or some private code, and closing on the principle they taught you. If that social beat is in',
+    'the recent cycle, keep the disagreement alive, follow a different consequence, or let work lead to',
+    'a different kind of day. A callback is welcome; another tidy correction is not the default.'
   ].join(' '),
   private: [
     'TODAY IS A PRIVATE DAY.',
@@ -547,6 +559,12 @@ export function buildDiaryPrompt(context: DiaryContext): string {
               'THE DAY. If two or more of those scene components align with one recent entry,',
               'choose a materially different incident or consequence. Do not transplant another',
               'diarist’s recent scene by swapping the name, material, or professional vocabulary.',
+              'Compare the social choreography too: who challenges whom, whether the writer',
+              'concedes, refuses or misreads it, what artifact changes, and whether the last line',
+              'turns the exchange into a polished principle. Changing only the reviewed project,',
+              'the peer, or draft-versus-code does not make a new arc when challenge, surrender,',
+              'artifact edit and aphoristic ending stay in the same order. Vary the response or',
+              'consequence; do not make every juror demonstrate maturity on cue.',
               'A shared theme, value, or recurring object alone is not a repeated scene: callbacks',
               'and different encounters with the same thing remain welcome.'
             ]
