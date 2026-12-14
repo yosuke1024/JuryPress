@@ -1,5 +1,25 @@
 # Editorial QA fixes — prompt history
 
+## Prompt 4.8.8 / recommendation advisory 1.8.0 (2026-12-14)
+
+Issue #171 found two Prompt 4.8.7 reviews turning adoption uncertainty into product
+telemetry or a documentation-site funnel. One recommendation did so even while naming the
+project's explicit no-analytics stance; the other used page visits as a proxy for successful
+third-party replication of a hardware mod.
+
+Prompt 4.8.8 makes telemetry a project-specific option rather than the default. It preserves
+explicit privacy, local-first and no-analytics constraints, and asks first for a bounded manual
+pilot, third-party reproduction, issue template or existing support-channel checklist that
+observes the actual success or failure. In-product measurement remains available when the
+collected evidence shows the project already accepts it and it directly measures the concern.
+
+`RECOMMENDATION_ADOPTION_MEASUREMENT_PROXY` records the two narrow lexical regressions as an
+advisory warning: adding measurement while naming a no-analytics constraint, or using page
+traffic as a proxy for replication. It does not block publication, rewrite a recommendation,
+ban analytics, add a model call or retry, or change the rubric, scores, selection,
+response-first contract, or existing repair bounds. Archived articles retain their original
+contract; the new prompt applies to subsequent routine generation.
+
 ## Prompt 4.8.7 / validator 3.8.0 (2026-11-23)
 
 Issue #139 recurred in Prompt 4.8.6 articles when single-person stewardship or issue-triage

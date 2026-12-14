@@ -51,7 +51,7 @@ import type { QualityFinding } from '../../schemas/generation-record';
  * only evolve independently.
  */
 
-export const EDITORIAL_RECOMMENDATION_RULE_VERSION = '1.7.0';
+export const EDITORIAL_RECOMMENDATION_RULE_VERSION = '1.8.0';
 
 /** 4.8.1 adds the documentation-to-verification self-check (#139). */
 export function documentationValidationContractApplies(version: string | null | undefined): boolean {
@@ -101,6 +101,14 @@ export function recommendationHandoffContractApplies(version: string | null | un
   return major > 4 || (major === 4 && (minor > 8 || (minor === 8 && patch >= 7)));
 }
 
+/** 4.8.8 keeps adoption experiments inside the project's stated privacy posture (#171). */
+export function recommendationPrivacyContractApplies(version: string | null | undefined): boolean {
+  const match = version?.match(/^(\d+)\.(\d+)\.(\d+)$/);
+  if (!match) return false;
+  const [, major, minor, patch] = match.map(Number);
+  return major > 4 || (major === 4 && (minor > 8 || (minor === 8 && patch >= 8)));
+}
+
 const DOCUMENT_ONLY_ARTIFACT = /\b(?:specifications?|specs?|guides?|roadmaps?|polic(?:y|ies)|documents?|documentation|governance\.md|rfcs?)\b/i;
 const REFINED_DOCUMENT_ONLY_ARTIFACT = /\b(?:schemas?)\b/i;
 const EVIDENCE_DOCUMENT_ONLY_ARTIFACT = /\b(?:matri(?:x|ces))\b/i;
@@ -144,6 +152,25 @@ export function externalAdoptionWithoutProof(concern: string, action: string): b
   return ADOPTION_CONCERN.test(concern)
     && EXTERNAL_PARTY_ACTION.test(action)
     && !MAINTAINER_OWNED_PROOF.test(action);
+}
+
+const REPLICATION_CONCERN = /\b(?:replication|replicate[sd]?|reproduc(?:e[sd]?|tion)|readers? become modders?)\b/i;
+const VISIT_PROXY = /\b(?:page|section|docs?|site)\b[^.;!?]{0,90}\b(?:visits?|clicks?|drop-off|funnel)\b|\b(?:visits?|clicks?)\b[^.;!?]{0,90}\b(?:page|section|docs?|site)\b/i;
+const PRODUCT_MEASUREMENT = /\b(?:instrument|telemetry|analytics|adoption funnel|usage tracking|track distinct visits?|records?[^.;!?]{0,50}(?:step|completion))\b/i;
+const NO_ANALYTICS_CONSTRAINT = /\b(?:no[- ]analytics|without analytics|analytics[- ]free)\b/i;
+
+/**
+ * Advisory-only detector for the two #171 regressions. It deliberately does not reject
+ * analytics in general: it records either an explicit no-analytics contradiction in the
+ * action itself, or page traffic being used as a proxy for physical/software replication.
+ */
+export function adoptionMeasurementProxyConflict(concern: string, action: string): string | null {
+  if (!PRODUCT_MEASUREMENT.test(action)) return null;
+  if (NO_ANALYTICS_CONSTRAINT.test(action)) return 'the action adds measurement while naming a no-analytics constraint';
+  if (REPLICATION_CONCERN.test(concern) && VISIT_PROXY.test(action)) {
+    return 'page traffic is used as a proxy for third-party replication';
+  }
+  return null;
 }
 
 const STEWARDSHIP_OR_TRIAGE_CONCERN = /\b(?:single[ -](?:primary[ -])?(?:author|maintainer|contributor)|sole (?:author|maintainer|contributor)|bus[ -]factor|stewardship|abandonment|triage (?:backlog|bottleneck)|unanswered issues?|unresolved issues?)\b/i;
@@ -714,6 +741,19 @@ export function collectEditorialRecommendationFindings(
         `Start with a maintainer-owned adapter, prototype, upstream-ready pull request, or usage ` +
         `measurement that can be completed and checked inside the current repository.`
       ));
+    }
+    if (recommendationPrivacyContractApplies(promptVersion)) {
+      const proxyConflict = adoptionMeasurementProxyConflict(primaryConcern, action);
+      if (proxyConflict) {
+        findings.push(warning(
+          'RECOMMENDATION_ADOPTION_MEASUREMENT_PROXY',
+          `${base}.recommended_next_step.action`,
+          `Judge ${judgeName}'s adoption step uses an unsuitable measurement proxy: ${proxyConflict}. ` +
+          `Preserve the project's stated privacy posture and observe the actual success or failure with ` +
+          `a bounded manual pilot, third-party reproduction, issue template, or existing support channel. ` +
+          `This advisory does not prohibit analytics where the evidence shows the project already accepts it.`
+        ));
+      }
     }
     if (recommendationHandoffContractApplies(promptVersion) && stewardshipWithoutHandoff(primaryConcern, action)) {
       findings.push(warning(

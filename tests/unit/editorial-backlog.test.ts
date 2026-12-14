@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { collectMetadataConsistencyFindings, repairMetadataConsistency } from '../../src/lib/evaluation/metadata-consistency';
-import { collectEditorialRecommendationFindings, documentsWithoutValidation, documentationValidationContractApplies, externalAdoptionWithoutProof, recommendationEvidenceContractApplies, recommendationFeasibilityContractApplies, recommendationHandoffContractApplies, recommendationRefinementContractApplies, recommendationReturnCheckApplies, stewardshipWithoutHandoff } from '../../src/lib/evaluation/editorial-recommendations';
+import { adoptionMeasurementProxyConflict, collectEditorialRecommendationFindings, documentsWithoutValidation, documentationValidationContractApplies, externalAdoptionWithoutProof, recommendationEvidenceContractApplies, recommendationFeasibilityContractApplies, recommendationHandoffContractApplies, recommendationPrivacyContractApplies, recommendationRefinementContractApplies, recommendationReturnCheckApplies, stewardshipWithoutHandoff } from '../../src/lib/evaluation/editorial-recommendations';
 import { validateContent } from '../../src/lib/generation/validator';
 import { Evaluator } from '../../src/lib/evaluation/evaluator';
 import { createEditorialFixture } from '../fixtures/refined-review';
@@ -236,6 +236,64 @@ describe('document-only recommendations (#139)', () => {
     const warning = findings.find(f => f.code === 'RECOMMENDATION_STEWARDSHIP_WITHOUT_HANDOFF');
     expect(warning?.severity).toBe('warning');
     expect(warning?.message).toContain('another contributor');
+  });
+
+  it('preserves no-analytics constraints and tests replication directly from 4.8.8 (#171)', () => {
+    const evaluator = new Evaluator() as any;
+    const prompt = (promptVersion: string) => evaluator.buildEditorialPrompt({
+      canonicalDisplayName: 'minimail', candidate: { canonicalUrl: 'https://example.com' },
+      sanitizedMetadata: {}, metadataSnapshot: snapshot, budgeted: [], promptVersion
+    });
+    const regressions = [
+      {
+        concern: 'The project has attention without demonstrated replication.',
+        action: 'Instrument the existing docs site with a minimal adoption funnel: track distinct visits to the flash-command section and publish weekly drop-off.'
+      },
+      {
+        concern: 'Adoption depends on a from-source path and nothing measures where adopters stop.',
+        action: 'Instrument the install path with a local opt-in check, honoring the no-analytics stance, that records which step each user completes.'
+      }
+    ];
+    expect(recommendationPrivacyContractApplies('4.8.7')).toBe(false);
+    expect(recommendationPrivacyContractApplies('4.8.8')).toBe(true);
+    expect(adoptionMeasurementProxyConflict(regressions[0].concern, regressions[0].action)).toContain('replication');
+    expect(adoptionMeasurementProxyConflict(regressions[1].concern, regressions[1].action)).toContain('no-analytics');
+    expect(prompt('4.8.7')).not.toContain('do not default to product telemetry');
+    for (const expected of [
+      'do not default to product telemetry',
+      'Preserve every explicit privacy, local-first, or no-analytics constraint',
+      'page visits do not prove a hardware mod or installation succeeded',
+      'analytics is not forbidden, it is simply not the default'
+    ]) expect(prompt('4.8.8')).toContain(expected);
+  });
+
+  it('records the two published proxy regressions as warnings, without banning valid analytics', () => {
+    const regressions = [
+      {
+        judge_id: 'marcus',
+        concerns: ['The project has attention without demonstrated replication.'],
+        recommended_next_step: { action: 'Instrument the docs site with an adoption funnel that tracks distinct visits to the flash-command section.' }
+      },
+      {
+        judge_id: 'alex',
+        concerns: ['Adoption depends on a from-source path.'],
+        recommended_next_step: { action: 'Instrument the install path with a local opt-in check, honoring the no-analytics stance, that records which step each user completes.' }
+      }
+    ];
+    const current = collectEditorialRecommendationFindings({ judges: regressions }, '4.8.8')
+      .filter(f => f.code === 'RECOMMENDATION_ADOPTION_MEASUREMENT_PROXY');
+    expect(current).toHaveLength(2);
+    expect(current.every(f => f.severity === 'warning')).toBe(true);
+    expect(collectEditorialRecommendationFindings({ judges: regressions }, '4.8.7')
+      .some(f => f.code === 'RECOMMENDATION_ADOPTION_MEASUREMENT_PROXY')).toBe(false);
+    expect(adoptionMeasurementProxyConflict(
+      'The existing opt-in analytics do not identify where users abandon onboarding.',
+      'Use the existing opt-in analytics event to measure onboarding completion.'
+    )).toBeNull();
+    expect(adoptionMeasurementProxyConflict(
+      'The project has attention without demonstrated replication.',
+      'Ask three external modders to complete one build and flash, then record success and blockers in an issue template.'
+    )).toBeNull();
   });
 });
 
