@@ -58,6 +58,7 @@ const adsenseClient = adSenseClientId({
     
     <!-- Global Header Styles -->
     <link rel="stylesheet" href={withBase('/global-header.css')} />
+    {Astro.site?.hostname === 'pixapps.ai' && <link rel="stylesheet" href="/global-header.css" />}
 
     <!-- Favicon -->
     <link rel="icon" href={withBase('/favicon.svg')} type="image/svg+xml" />

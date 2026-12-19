@@ -126,3 +126,13 @@ and JuryPress-specific branding are not included in the MIT License.
 
 See [LICENSE](./LICENSE), [LICENSING.md](./LICENSING.md), and
 [ATTRIBUTION.md](./ATTRIBUTION.md).
+
+## PixApps global navigation
+
+Edit menus in `pixapps-landing/public/global-navigation.json` and publish the landing site.
+On pixapps.ai, the deferred `/global-header-media.js` script updates the desktop and mobile
+menus before the local controls bind. The site keeps its section links and drawer.
+The static fallback is generated from `src/global-navigation.json`. Refresh it together
+with CSS and the icon via `npx tsx scripts/sync-global-header.ts` with a sibling
+`../pixapps-landing` checkout. Commit snapshot updates when refreshing the fallback.
+Independent builds work without the sibling or a network fetch.
