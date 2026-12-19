@@ -1,0 +1,141 @@
+[
+  {
+    "id": "products",
+    "label": {
+      "ja": "Products",
+      "en": "Products"
+    },
+    "children": [
+      {
+        "id": "pixmeal",
+        "label": {
+          "ja": "PixMeal",
+          "en": "PixMeal"
+        },
+        "href": "/pixmeal/",
+        "status": {
+          "ja": "Live",
+          "en": "Live"
+        }
+      },
+      {
+        "id": "pixwork",
+        "label": {
+          "ja": "PixWork",
+          "en": "PixWork"
+        },
+        "href": "/pixwork/",
+        "status": {
+          "ja": "Live",
+          "en": "Live"
+        }
+      },
+      {
+        "id": "pixtale",
+        "label": {
+          "ja": "PixTale",
+          "en": "PixTale"
+        },
+        "href": "/pixtale/",
+        "status": {
+          "ja": "Live",
+          "en": "Live"
+        }
+      },
+      {
+        "id": "nikucue",
+        "label": {
+          "ja": "NikuCue",
+          "en": "NikuCue"
+        },
+        "href": "/nikucue/",
+        "hrefEn": "/nikucue/en/",
+        "status": {
+          "ja": "Live",
+          "en": "Live"
+        }
+      },
+      {
+        "id": "simple-games",
+        "label": {
+          "ja": "Simple Games",
+          "en": "Simple Games"
+        },
+        "href": "/simple-games/",
+        "status": {
+          "ja": "Live",
+          "en": "Live"
+        }
+      }
+    ]
+  },
+  {
+    "id": "open-source",
+    "label": {
+      "ja": "Open Source",
+      "en": "Open Source"
+    },
+    "children": [
+      {
+        "id": "judgie-ai",
+        "label": {
+          "ja": "Judgie-AI",
+          "en": "Judgie-AI"
+        },
+        "href": "https://github.com/yosuke1024/Judgie-AI",
+        "external": true
+      },
+      {
+        "id": "lightcrawl",
+        "label": {
+          "ja": "LightCrawl",
+          "en": "LightCrawl"
+        },
+        "href": "https://github.com/yosuke1024/LightCrawl",
+        "status": {
+          "ja": "Discontinued",
+          "en": "Discontinued"
+        },
+        "external": true
+      }
+    ]
+  },
+  {
+    "id": "media",
+    "label": {
+      "ja": "Media",
+      "en": "Media"
+    },
+    "children": [
+      {
+        "id": "jurypress",
+        "label": {
+          "ja": "JuryPress",
+          "en": "JuryPress"
+        },
+        "href": "https://pixapps.ai/jurypress/"
+      },
+      {
+        "id": "lensweave",
+        "label": {
+          "ja": "LensWeave",
+          "en": "LensWeave"
+        },
+        "href": "https://pixapps.ai/lensweave/",
+        "status": {
+          "ja": "Beta",
+          "en": "Beta"
+        }
+      }
+    ]
+  },
+  {
+    "id": "build-notes",
+    "label": {
+      "ja": "Build Notes",
+      "en": "Build Notes"
+    },
+    "href": "/build-notes/",
+    "hrefEn": "/en/build-notes/"
+  }
+]

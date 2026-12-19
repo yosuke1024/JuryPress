@@ -240,6 +240,13 @@ describe('mobile layout contract (real build)', () => {
     });
   });
 
+  it('links to the English NikuCue landing page in both Products menus', () => {
+    const links = html('rankings').match(/<a\b[^>]*href="\/nikucue\/en\/"[^>]*>/g) ?? [];
+    expect(links).toHaveLength(2);
+    expect(links.some(link => link.includes('global-header-menuitem'))).toBe(true);
+    expect(links.some(link => link.includes('global-header-accordion-link'))).toBe(true);
+  });
+
   describe('mobile drawer', () => {
     it('ships an explicit close control inside the drawer', () => {
       const page = html('rankings');
