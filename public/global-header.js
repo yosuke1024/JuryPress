@@ -10,6 +10,7 @@
         { id: 'pixmeal', label: { ja: 'PixMeal', en: 'PixMeal' }, href: '/pixmeal/', status: { ja: 'Live', en: 'Live' } },
         { id: 'pixwork', label: { ja: 'PixWork', en: 'PixWork' }, href: '/pixwork/', status: { ja: 'Live', en: 'Live' } },
         { id: 'pixtale', label: { ja: 'PixTale', en: 'PixTale' }, href: '/pixtale/', status: { ja: 'Live', en: 'Live' } },
+        { id: 'nikucue', label: { ja: 'NikuCue', en: 'NikuCue' }, href: '/nikucue/', hrefEn: '/nikucue/en/', status: { ja: 'Live', en: 'Live' } },
         { id: 'simple-games', label: { ja: 'Simple Games', en: 'Simple Games' }, href: '/simple-games/', status: { ja: 'Live', en: 'Live' } }
       ]
     },
@@ -283,7 +284,7 @@
 
   // Helper: Check active navigation group
   function getActiveItem(path) {
-    if (/\/pixmeal(\/|$)/.test(path) || /\/pixwork(\/|$)/.test(path) || /\/pixtale(\/|$)/.test(path) || /\/simple-games(\/|$)/.test(path)) {
+    if (/\/nikucue(\/|$)/.test(path) || /\/pixmeal(\/|$)/.test(path) || /\/pixwork(\/|$)/.test(path) || /\/pixtale(\/|$)/.test(path) || /\/simple-games(\/|$)/.test(path)) {
       return 'products';
     }
     if (/\/marketplace(\/|$)/.test(path) || path.includes('github.com/yosuke1024/Judgie-AI') || path.includes('github.com/yosuke1024/LightCrawl')) {
@@ -363,6 +364,7 @@
         if (/\/pixmeal(\/|$)/.test(path)) localNavTitle = 'PixMeal';
         else if (/\/pixwork(\/|$)/.test(path)) localNavTitle = 'PixWork';
         else if (/\/pixtale(\/|$)/.test(path)) localNavTitle = 'PixTale';
+        else if (/\/nikucue(\/|$)/.test(path)) localNavTitle = 'NikuCue';
         else if (/\/simple-games(\/|$)/.test(path)) localNavTitle = 'Simple Games';
         else if (/\/jurypress(\/|$)/.test(path)) localNavTitle = 'JuryPress';
       }
@@ -483,7 +485,7 @@
 
         item.children.forEach(child => {
           const link = document.createElement('a');
-          link.href = child.href;
+          link.href = getLocale() !== 'ja' && child.hrefEn ? child.hrefEn : child.href;
           link.setAttribute('role', 'menuitem');
           link.className = 'global-header-menuitem';
           
@@ -786,7 +788,7 @@
 
         item.children.forEach(child => {
           const link = document.createElement('a');
-          link.href = child.href;
+          link.href = getLocale() !== 'ja' && child.hrefEn ? child.hrefEn : child.href;
           link.className = 'global-header-accordion-link';
           
           if (child.external) {
