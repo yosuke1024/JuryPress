@@ -224,6 +224,26 @@ describe('document-only recommendations (#139)', () => {
     expect(prompt('4.8.7')).toContain('succeed without the primary maintainer');
   });
 
+  it('keeps an unverified outside releaser off the first handoff step from 4.8.9 (#174)', () => {
+    const evaluator = new Evaluator() as any;
+    const prompt = (promptVersion: string): string => evaluator.buildEditorialPrompt({
+      canonicalDisplayName: 'Example', candidate: { canonicalUrl: 'https://example.com' },
+      sanitizedMetadata: {}, metadataSnapshot: snapshot, budgeted: [], promptVersion
+    });
+    const legacy = prompt('4.8.8');
+    expect(legacy).toContain('have one other contributor complete one release');
+    expect(legacy).not.toContain('does not establish release access');
+    for (const version of ['4.8.9', '4.9.0']) {
+      const updated = prompt(version);
+      expect(updated).not.toContain('have one other contributor complete one release');
+      expect(updated).toContain('a fork, an open pull request, or community interest does not establish release access');
+      expect(updated).toContain('one non-publishing rehearsal the maintainer can start independently');
+      expect(updated).toContain('already has the required access for that specific task');
+      expect(updated).toContain('call the result a rehearsal, not proof of shared ownership');
+      expect(updated).toContain('A guide alone does not exercise a handoff');
+    }
+  });
+
   it('records stewardship handoff findings as advisory warnings only', () => {
     const concern = 'Single-maintainer stewardship creates abandonment risk.';
     const action = 'Publish a contribution guide and release automation for future maintainers.';

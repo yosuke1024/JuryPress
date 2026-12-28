@@ -1,5 +1,16 @@
 # Editorial QA fixes — prompt history
 
+## Prompt 4.8.9 (2026-12-28, #174)
+
+Bob, Jiwa and Homeassistant Espscreen turned the 4.8.7 handoff exercise into an
+end-to-end live release by an outside contributor, without evidence of a ready
+operator with release access. The next step now starts with one exercised seam
+the current maintainer can run without publishing or granting permissions (for
+example, building one unpublished artifact or triaging one reproducible issue).
+Record a blocker or pass signal. A second operator can repeat the seam with
+existing access; until they do, a rehearsal does not establish shared ownership.
+This changes the prompt only, not release permissions, validators, or call count.
+
 ## Prompt 4.8.8 / recommendation advisory 1.8.0 (2026-12-14)
 
 Issue #171 found two Prompt 4.8.7 reviews turning adoption uncertainty into product

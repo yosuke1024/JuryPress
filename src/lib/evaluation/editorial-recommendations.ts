@@ -109,6 +109,14 @@ export function recommendationPrivacyContractApplies(version: string | null | un
   return major > 4 || (major === 4 && (minor > 8 || (minor === 8 && patch >= 8)));
 }
 
+/** 4.8.9 makes stewardship rehearsals achievable without unverified release access (#174). */
+export function recommendationHandoffFeasibilityApplies(version: string | null | undefined): boolean {
+  const match = version?.match(/^(\d+)\.(\d+)\.(\d+)$/);
+  if (!match) return false;
+  const [, major, minor, patch] = match.map(Number);
+  return major > 4 || (major === 4 && (minor > 8 || (minor === 8 && patch >= 9)));
+}
+
 const DOCUMENT_ONLY_ARTIFACT = /\b(?:specifications?|specs?|guides?|roadmaps?|polic(?:y|ies)|documents?|documentation|governance\.md|rfcs?)\b/i;
 const REFINED_DOCUMENT_ONLY_ARTIFACT = /\b(?:schemas?)\b/i;
 const EVIDENCE_DOCUMENT_ONLY_ARTIFACT = /\b(?:matri(?:x|ces))\b/i;
